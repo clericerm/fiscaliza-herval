@@ -15,14 +15,31 @@ import streamlit as st
 # CONFIGURAÇÃO DA PÁGINA E DADOS OFICIAIS DE SANTA MARIA DO HERVAL (RS)
 # ==============================================================================
 st.set_page_config(
-    page_title="Fiscaliza Herval V5.2 - Controle Social Completo",
+    page_title="Fiscaliza Herval V6.2 - Controle Social Completo",
     page_icon="🛡️",
     layout="wide",
 )
 
 IBGE_SMH = "4316956"
+TSE_SMH = "86207"
+TSE_ELEICAO_2024 = "2045202024"
 MULTI24_BASE = "https://transparencia.santamariadoherval.rs.gov.br/multi24/sistemas/multi24/webservices"
 SICONFI_BASE = "https://apidatalake.tesouro.gov.br/ords/siconfi/tt"
+OBRASGOV_URL = "https://api.obrasgov.gestao.gov.br/obrasgov/api/projeto-investimento"
+TSE_REST_BASE = "https://divulgacandcontas.tse.jus.br/divulga/rest/v1"
+TSE_CDN_CAND_2024 = "https://cdn.tse.jus.br/estatistica/sead/odsele/consulta_cand/consulta_cand_2024.zip"
+
+# Headers explícitos para evitar bloqueio HTTP 403 contra python-requests padrão
+HEADERS_APP = {
+    "User-Agent": "FiscalizaHerval/1.0 (controle-social-rs)",
+    "Accept": "application/json, text/plain, */*",
+}
+
+HEADERS_BROWSER = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8",
+}
 
 ORGAOS = {
     "Prefeitura Municipal de Santa Maria do Herval": {
@@ -63,6 +80,8 @@ PALAVRAS_SENSIVEIS = [
     ("Locações / Aluguéis", ["LOCACAO", "LOCAÇÃO", "ALUGUEL"]),
 ]
 
+TERMOS_OBRAS = "OBRA|PAVIMENT|ASFALT|REFORMA|CONSTRU|ENGENHAR|PONTE|DRENAGEM|CALCAMENTO|CALÇAMENTO|ESCOLA|UBS|GINASIO|GINÁSIO|INFRAESTRUTURA"
+
 FUNCOES_PRINCIPAIS = {
     "LEGISLATIVA": "Legislativa (Câmara)",
     "ADMINISTRAÇÃO": "Administração",
@@ -98,9 +117,9 @@ FUNCOES_PRINCIPAIS = {
 # ==============================================================================
 def obter_chave_cgu_salva() -> str:
     try:
-        return st.secrets.get("CGU_API_KEY", "")
+        return str(st.secrets.get("CGU_API_KEY", "")).strip()
     except Exception:
-        return os.environ.get("CGU_API_KEY", "")
+        return str(os.environ.get("CGU_API_KEY", "")).strip()
 
 
 def formatar_reais(valor):
@@ -186,10 +205,9 @@ def ler_csv_do_zip(zf: zipfile.ZipFile, nome_arquivo: str) -> pd.DataFrame:
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def buscar_municipios_rs_ibge():
-    """Busca todos os 497 municípios do Rio Grande do Sul direto na API oficial do IBGE."""
     url = "https://servicodados.ibge.gov.br/api/v1/localidades/estados/RS/municipios"
     try:
-        resp = requests.get(url, timeout=15)
+        resp = requests.get(url, headers=HEADERS_APP, timeout=15)
         if resp.status_code == 200:
             lista = resp.json()
             mapa = {item["nome"]: str(item["id"]) for item in lista if item.get("nome") and item.get("id")}
@@ -201,17 +219,317 @@ def buscar_municipios_rs_ibge():
 
 
 # ==============================================================================
-# COLETORES: SICONFI (COM SUPORTE A RREO/RGF SIMPLIFICADO)
+# CONSULTA DE CNPJ COM 3 CAMADAS (BRASILAPI -> MINHA RECEITA -> CNPJ.WS)
+# ==============================================================================
+def _normalizar_cnpjws(d: dict) -> dict:
+    """Converte o formato da API publica.cnpj.ws para o formato padrão usado no painel."""
+    est = d.get("estabelecimento") or {}
+    ativ = est.get("atividade_principal") or {}
+    cid = est.get("cidade") or {}
+    uf = est.get("estado") or {}
+    mot = est.get("motivo_situacao_cadastral") or {}
+    socios_norm = [{"nome_socio": s.get("nome", "")} for s in (d.get("socios") or []) if isinstance(s, dict)]
+
+    return {
+        "razao_social": d.get("razao_social", ""),
+        "capital_social": d.get("capital_social", 0),
+        "descricao_situacao_cadastral": est.get("situacao_cadastral", ""),
+        "data_situacao_cadastral": est.get("data_situacao_cadastral", ""),
+        "descricao_motivo_situacao_cadastral": mot.get("descricao", "") if isinstance(mot, dict) else str(mot),
+        "data_inicio_atividade": est.get("data_inicio_atividade", ""),
+        "cnae_fiscal_descricao": ativ.get("descricao", ""),
+        "logradouro": est.get("logradouro", ""),
+        "numero": est.get("numero", ""),
+        "municipio": cid.get("nome", ""),
+        "uf": uf.get("sigla", ""),
+        "cep": est.get("cep", ""),
+        "qsa": socios_norm,
+    }
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def consultar_cnpj_brasilapi(cnpj: str):
+    """Tenta BrasilAPI (com User-Agent explícito), depois Minha Receita, depois CNPJ.ws."""
+    cnpj_limpo = normalizar_documento(cnpj)
+    if len(cnpj_limpo) != 14:
+        return None
+
+    # 1) BrasilAPI com User-Agent explícito (evita 403/429 da Vercel)
+    try:
+        resp = requests.get(f"https://brasilapi.com.br/api/cnpj/v1/{cnpj_limpo}", headers=HEADERS_APP, timeout=12)
+        if resp.status_code == 200:
+            return resp.json()
+    except Exception:
+        pass
+
+    # 2) Minha Receita (mesmo formato da BrasilAPI)
+    try:
+        resp2 = requests.get(f"https://minhareceita.org/{cnpj_limpo}", headers=HEADERS_APP, timeout=12)
+        if resp2.status_code == 200:
+            return resp2.json()
+    except Exception:
+        pass
+
+    # 3) CNPJ.ws (pública, limite 3 req/min)
+    try:
+        resp3 = requests.get(f"https://publica.cnpj.ws/cnpj/{cnpj_limpo}", headers=HEADERS_APP, timeout=12)
+        if resp3.status_code == 200:
+            return _normalizar_cnpjws(resp3.json())
+    except Exception:
+        pass
+
+    return None
+
+
+# ==============================================================================
+# COLETORES: OBRASGOV, TSE & QUERIDO DIÁRIO
+# ==============================================================================
+@st.cache_data(ttl=3600, show_spinner=False)
+def buscar_obrasgov_rs(max_paginas: int = 5):
+    todos = []
+    erro = ""
+    for pag in range(max_paginas):
+        try:
+            resp = requests.get(
+                OBRASGOV_URL,
+                params={"uf": "RS", "pagina": pag, "tamanhoDaPagina": 100},
+                headers=HEADERS_BROWSER,
+                timeout=20,
+            )
+            if resp.status_code != 200:
+                if pag == 0:
+                    erro = f"HTTP {resp.status_code}"
+                break
+            dados = resp.json()
+            lista = dados if isinstance(dados, list) else dados.get("content", dados.get("data", []))
+            if not lista:
+                break
+            todos.extend(lista)
+            if isinstance(dados, dict) and dados.get("last") is True:
+                break
+            if len(lista) < 100:
+                break
+        except Exception as e:
+            if pag == 0:
+                erro = str(e)
+            break
+    return todos, erro
+
+
+def formatar_obras_para_tabela(lista_obras: list):
+    linhas = []
+    for o in lista_obras:
+        tomadores = o.get("tomadores") or []
+        executores = o.get("executores") or []
+        nomes_tom = ", ".join([str(t.get("nome", "")) for t in tomadores if isinstance(t, dict) and t.get("nome")])
+        nomes_exec = ", ".join([str(e.get("nome", "")) for e in executores if isinstance(e, dict) and e.get("nome")])
+        fontes = o.get("fontesDeRecurso") or []
+        val_prev = sum([converter_numero(f.get("valorInvestimentoPrevisto")) for f in fontes if isinstance(f, dict)])
+        if val_prev == 0:
+            val_prev = converter_numero(o.get("valorPrevisto") or o.get("valorTotal"))
+
+        linhas.append({
+            "Situação": o.get("situacao", "N/D"),
+            "Nome da Obra / Projeto": o.get("nome", ""),
+            "Valor Previsto": val_prev,
+            "Tomador / Beneficiário": nomes_tom or str(o.get("municipio", "")),
+            "Executor": nomes_exec,
+            "Início Previsto": str(o.get("dataInicialPrevista", ""))[:10],
+            "Término Previsto": str(o.get("dataFinalPrevista", ""))[:10],
+            "Descrição": str(o.get("descricao", ""))[:220],
+            "ID Único": o.get("idUnico", ""),
+            "_RAW": str(o).upper(),
+        })
+    return pd.DataFrame(linhas)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def buscar_candidatos_tse_2024(cod_tse: str = TSE_SMH):
+    cargos = [(11, "Prefeito"), (12, "Vice-Prefeito"), (13, "Vereador")]
+    todos = []
+    bloqueio_waf = False
+
+    for cod_cargo, nome_cargo in cargos:
+        url = f"{TSE_REST_BASE}/candidatura/listar/2024/{cod_tse}/{TSE_ELEICAO_2024}/{cod_cargo}/candidatos"
+        try:
+            resp = requests.get(url, headers=HEADERS_BROWSER, timeout=15)
+            if resp.status_code == 403:
+                bloqueio_waf = True
+                break
+            if resp.status_code != 200:
+                continue
+            dados = resp.json()
+            for c in dados.get("candidatos", []):
+                partido = c.get("partido") or {}
+                todos.append({
+                    "Cargo": nome_cargo,
+                    "cod_cargo": cod_cargo,
+                    "id": c.get("id"),
+                    "Número": c.get("numero"),
+                    "Nome na Urna": c.get("nomeUrna", ""),
+                    "Nome Completo": c.get("nomeCompleto", ""),
+                    "Partido": partido.get("sigla", ""),
+                    "num_partido": partido.get("numero", ""),
+                    "Resultado": c.get("descricaoTotalizacao", ""),
+                    "Situação": c.get("descricaoSituacao", ""),
+                    "Total Bens Declarados": converter_numero(c.get("totalDeBens")),
+                    "Link TSE": f"https://divulgacandcontas.tse.jus.br/divulga/#/candidato/RS/{cod_tse}/{TSE_ELEICAO_2024}/{c.get('id')}",
+                })
+        except Exception:
+            bloqueio_waf = True
+            break
+
+    if todos and not bloqueio_waf:
+        return pd.DataFrame(todos), "API ao vivo do TSE", ""
+
+    try:
+        r_zip = requests.get(TSE_CDN_CAND_2024, headers=HEADERS_BROWSER, timeout=90)
+        if r_zip.status_code != 200:
+            return pd.DataFrame(), "", f"CDN TSE (cdn.tse.jus.br) retornou HTTP {r_zip.status_code}"
+
+        zf = zipfile.ZipFile(io.BytesIO(r_zip.content))
+        arq_rs = next((n for n in zf.namelist() if "RS" in n.upper() and n.upper().endswith(".CSV")), None)
+        if not arq_rs:
+            return pd.DataFrame(), "", "Arquivo do RS não encontrado no ZIP do TSE."
+
+        partes_smh = []
+        cols_usar = [
+            "SG_UE", "DS_CARGO", "CD_CARGO", "SQ_CANDIDATO", "NR_CANDIDATO",
+            "NM_URNA_CANDIDATO", "NM_CANDIDATO", "SG_PARTIDO", "NR_PARTIDO",
+            "DS_SIT_TOT_TURNO", "DS_SITUACAO_CANDIDATURA", "DS_OCUPACAO",
+        ]
+        with zf.open(arq_rs) as f:
+            for chunk in pd.read_csv(
+                f,
+                sep=";",
+                encoding="latin1",
+                dtype=str,
+                chunksize=20000,
+                usecols=lambda c: c in cols_usar,
+                on_bad_lines="skip",
+            ):
+                filtro = chunk[chunk["SG_UE"].astype(str).str.strip().str.lstrip("0") == cod_tse.lstrip("0")]
+                if not filtro.empty:
+                    partes_smh.append(filtro)
+
+        if not partes_smh:
+            return pd.DataFrame(), "", f"Nenhum candidato encontrado para UE {cod_tse}."
+
+        df_rs = pd.concat(partes_smh, ignore_index=True)
+        linhas = []
+        for _, r in df_rs.iterrows():
+            sq = str(r.get("SQ_CANDIDATO", "")).strip()
+            linhas.append({
+                "Cargo": str(r.get("DS_CARGO", "")).title(),
+                "cod_cargo": int(r.get("CD_CARGO", 13)) if str(r.get("CD_CARGO", "")).isdigit() else 13,
+                "id": sq,
+                "Número": r.get("NR_CANDIDATO", ""),
+                "Nome na Urna": r.get("NM_URNA_CANDIDATO", ""),
+                "Nome Completo": r.get("NM_CANDIDATO", ""),
+                "Partido": r.get("SG_PARTIDO", ""),
+                "num_partido": r.get("NR_PARTIDO", ""),
+                "Resultado": r.get("DS_SIT_TOT_TURNO", ""),
+                "Situação": r.get("DS_SITUACAO_CANDIDATURA", ""),
+                "Ocupação": r.get("DS_OCUPACAO", ""),
+                "Link TSE": f"https://divulgacandcontas.tse.jus.br/divulga/#/candidato/RS/{cod_tse}/{TSE_ELEICAO_2024}/{sq}",
+            })
+        return pd.DataFrame(linhas), "Dados Abertos TSE (cdn.tse.jus.br)", ""
+    except Exception as e:
+        return pd.DataFrame(), "", f"Erro ao consultar TSE: {e}"
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def buscar_detalhe_e_contas_tse(cod_tse: str, cod_cargo: int, num_partido, num_cand, id_cand):
+    detalhe = {}
+    contas = {}
+    receitas_lista = []
+    bloqueado = False
+
+    url_det = f"{TSE_REST_BASE}/candidatura/buscar/2024/{cod_tse}/{TSE_ELEICAO_2024}/candidato/{id_cand}"
+    try:
+        r1 = requests.get(url_det, headers=HEADERS_BROWSER, timeout=15)
+        if r1.status_code == 403:
+            bloqueado = True
+        elif r1.status_code == 200:
+            detalhe = r1.json()
+    except Exception:
+        bloqueado = True
+
+    if not bloqueado:
+        url_con = f"{TSE_REST_BASE}/prestador/consulta/{TSE_ELEICAO_2024}/2024/{cod_tse}/{cod_cargo}/{num_partido}/{num_cand}/{id_cand}"
+        try:
+            r2 = requests.get(url_con, headers=HEADERS_BROWSER, timeout=15)
+            if r2.status_code == 403:
+                bloqueado = True
+            elif r2.status_code == 200:
+                contas = r2.json()
+                id_prest = contas.get("idPrestador")
+                id_ent = contas.get("idEntrega")
+                if id_prest and id_ent:
+                    for url_rec in [
+                        f"{TSE_REST_BASE}/prestador/consulta/receitas/{TSE_ELEICAO_2024}/{id_prest}/{id_ent}",
+                        f"{TSE_REST_BASE}/prestador/consulta/receitas/2/{id_prest}/{id_ent}",
+                    ]:
+                        r3 = requests.get(url_rec, headers=HEADERS_BROWSER, timeout=15)
+                        if r3.status_code == 200 and isinstance(r3.json(), list):
+                            receitas_lista = r3.json()
+                            break
+        except Exception:
+            pass
+
+    return detalhe, contas, receitas_lista, bloqueado
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def verificar_cobertura_querido_diario(ibge: str):
+    for base in ["https://api.queridodiario.org.br", "https://queridodiario.ok.org.br/api"]:
+        try:
+            r = requests.get(
+                f"{base}/gazettes",
+                params={"territory_ids": ibge, "size": 1},
+                headers=HEADERS_BROWSER,
+                timeout=15,
+            )
+            if r.status_code == 200:
+                total = int(r.json().get("total_gazettes", 0))
+                return True, base, total, ""
+        except Exception:
+            continue
+    return False, "", 0, "API do Querido Diário indisponível no momento."
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def buscar_diarios_querido_diario(base_url: str, ibge: str, termo: str, dt_ini: date, dt_fim: date):
+    params = {
+        "territory_ids": ibge,
+        "querystring": termo,
+        "published_since": dt_ini.strftime("%Y-%m-%d"),
+        "published_until": dt_fim.strftime("%Y-%m-%d"),
+        "excerpt_size": 500,
+        "number_of_excerpts": 3,
+        "size": 20,
+        "sort_by": "descending_date",
+    }
+    try:
+        r = requests.get(f"{base_url}/gazettes", params=params, headers=HEADERS_BROWSER, timeout=20)
+        if r.status_code == 200:
+            return r.json().get("gazettes", []), ""
+        return [], f"HTTP {r.status_code}"
+    except Exception as e:
+        return [], str(e)
+
+
+# ==============================================================================
+# COLETORES: SICONFI (TESOURO NACIONAL)
 # ==============================================================================
 @st.cache_data(ttl=3600, show_spinner=False)
 def buscar_extrato_siconfi(ibge: str, ano: int):
     url = f"{SICONFI_BASE}/extrato_entregas"
     try:
-        resp = requests.get(url, params={"id_ente": ibge, "an_referencia": int(ano)}, timeout=25)
+        resp = requests.get(url, params={"id_ente": ibge, "an_referencia": int(ano)}, headers=HEADERS_APP, timeout=25)
         if resp.status_code != 200:
             return pd.DataFrame()
-        itens = resp.json().get("items", [])
-        return pd.DataFrame(itens)
+        return pd.DataFrame(resp.json().get("items", []))
     except Exception:
         return pd.DataFrame()
 
@@ -247,7 +565,7 @@ def buscar_rreo_completo_siconfi(ibge: str, ano: int):
                         "id_ente": ibge,
                         "offset": offset,
                     }
-                    resp = requests.get(url, params=params, timeout=30)
+                    resp = requests.get(url, params=params, headers=HEADERS_APP, timeout=30)
                     if resp.status_code != 200:
                         break
                     dados = resp.json()
@@ -300,7 +618,7 @@ def buscar_rgf_siconfi(ibge: str, ano: int, co_poder: str = "E"):
                     "co_poder": co_poder,
                     "id_ente": ibge,
                 }
-                resp = requests.get(url, params=params, timeout=30)
+                resp = requests.get(url, params=params, headers=HEADERS_APP, timeout=30)
                 if resp.status_code != 200:
                     continue
                 itens = resp.json().get("items", [])
@@ -447,15 +765,15 @@ def extrair_indicadores_siconfi(df_rreo: pd.DataFrame, df_rgf: pd.DataFrame):
 
 
 # ==============================================================================
-# COLETORES: TCE-RS EMPENHOS, LICITACON & BALANCETE
+# COLETORES: TCE-RS EMPENHOS, LICITACON & BALANCETE (COM HEADERS)
 # ==============================================================================
 @st.cache_data(ttl=3600, show_spinner=False)
 def buscar_empenhos_tcers(ano: int, cod_orgao: str):
     url = f"https://dados.tce.rs.gov.br/dados/municipal/empenhos/{ano}/{cod_orgao}.csv.zip"
     try:
-        resp = requests.get(url, timeout=60)
+        resp = requests.get(url, headers=HEADERS_BROWSER, timeout=60)
         if resp.status_code != 200:
-            return pd.DataFrame(), url, f"HTTP {resp.status_code} (arquivo de {ano} ainda não disponível)"
+            return pd.DataFrame(), url, f"TCE-RS retornou HTTP {resp.status_code} para {ano}."
         zf = zipfile.ZipFile(io.BytesIO(resp.content))
         csvs = [n for n in zf.namelist() if n.upper().endswith(".CSV")]
         if not csvs:
@@ -471,9 +789,9 @@ def buscar_empenhos_tcers(ano: int, cod_orgao: str):
 def buscar_licitacon_por_orgao(tipo: str, cod_orgao: str):
     url = f"https://dados.tce.rs.gov.br/dados/licitacon/{tipo}/orgao/{cod_orgao}.csv.zip"
     try:
-        resp = requests.get(url, timeout=45)
+        resp = requests.get(url, headers=HEADERS_BROWSER, timeout=45)
         if resp.status_code != 200:
-            return pd.DataFrame(), url, f"HTTP {resp.status_code}"
+            return pd.DataFrame(), url, f"TCE-RS LicitaCon retornou HTTP {resp.status_code}"
         zf = zipfile.ZipFile(io.BytesIO(resp.content))
         nomes = zf.namelist()
         alvo = "CONTRATO" if tipo == "contrato" else "LICITAC"
@@ -505,9 +823,9 @@ def buscar_licitacon_por_orgao(tipo: str, cod_orgao: str):
 def buscar_licitacon_consolidado_ano(tipo: str, ano: int, cod_orgao: str):
     url = f"https://dados.tce.rs.gov.br/dados/licitacon/{tipo}/ano/{ano}.csv.zip"
     try:
-        resp = requests.get(url, timeout=90)
+        resp = requests.get(url, headers=HEADERS_BROWSER, timeout=90)
         if resp.status_code != 200:
-            return pd.DataFrame(), url, f"HTTP {resp.status_code}"
+            return pd.DataFrame(), url, f"TCE-RS retornou HTTP {resp.status_code}"
         zf = zipfile.ZipFile(io.BytesIO(resp.content))
         nomes = zf.namelist()
         alvo = "CONTRATO" if tipo == "contrato" else "LICITAC"
@@ -530,17 +848,22 @@ def buscar_licitacon_consolidado_ano(tipo: str, ano: int, cod_orgao: str):
 @st.cache_data(ttl=3600, show_spinner=False)
 def buscar_balancete_tcers(ano: int, cod_orgao: str):
     url = f"https://dados.tce.rs.gov.br/dados/municipal/balancete-despesa/{ano}/{cod_orgao}.csv"
-    for enc in ("utf-8", "latin1"):
-        try:
-            df = pd.read_csv(url, sep=None, engine="python", encoding=enc, on_bad_lines="skip")
-            return df, url
-        except Exception:
-            continue
+    try:
+        resp = requests.get(url, headers=HEADERS_BROWSER, timeout=45)
+        if resp.status_code != 200:
+            return pd.DataFrame(), url
+        for enc in ("utf-8", "latin1"):
+            try:
+                return pd.read_csv(io.BytesIO(resp.content), sep=None, engine="python", encoding=enc, on_bad_lines="skip"), url
+            except Exception:
+                continue
+    except Exception:
+        pass
     return pd.DataFrame(), url
 
 
 # ==============================================================================
-# COLETORES: EMENDAS PIX, CGU, PNCP, MULTI24, BRASILAPI
+# COLETORES: EMENDAS PIX, CGU, PNCP, MULTI24
 # ==============================================================================
 @st.cache_data(ttl=3600, show_spinner=False)
 def buscar_emendas_pix_transferegov(municipio: str = "SANTA MARIA DO HERVAL", uf: str = "RS"):
@@ -550,9 +873,9 @@ def buscar_emendas_pix_transferegov(municipio: str = "SANTA MARIA DO HERVAL", uf
         "nome_beneficiario_plano_acao": f"ilike.*{municipio}*",
     }
     try:
-        resp = requests.get(url, params=params, timeout=30)
+        resp = requests.get(url, params=params, headers=HEADERS_APP, timeout=30)
         if resp.status_code != 200:
-            return pd.DataFrame(), url, f"HTTP {resp.status_code}: {resp.text[:200]}"
+            return pd.DataFrame(), url, f"Transferegov retornou HTTP {resp.status_code}"
         dados = resp.json()
         return (pd.DataFrame(dados) if dados else pd.DataFrame()), url, ""
     except Exception as e:
@@ -563,7 +886,7 @@ def buscar_emendas_pix_transferegov(municipio: str = "SANTA MARIA DO HERVAL", uf
 def buscar_emendas_cgu(ano: int, nome_autor: str, token_cgu: str):
     if not token_cgu:
         return pd.DataFrame(), "Token da CGU não informado."
-    headers = {"Accept": "application/json", "chave-api-dados": token_cgu}
+    headers = {"Accept": "application/json", "chave-api-dados": token_cgu, "User-Agent": HEADERS_APP["User-Agent"]}
     todos = []
     for pagina in range(1, 6):
         params = {"ano": int(ano), "pagina": pagina}
@@ -571,10 +894,10 @@ def buscar_emendas_cgu(ano: int, nome_autor: str, token_cgu: str):
             params["nomeAutor"] = nome_autor.strip()
         try:
             resp = requests.get("https://api.portaldatransparencia.gov.br/api-de-dados/emendas", headers=headers, params=params, timeout=20)
-            if resp.status_code == 401:
-                return pd.DataFrame(), "Chave da CGU inválida."
+            if resp.status_code in (401, 403):
+                return pd.DataFrame(), f"CGU retornou HTTP {resp.status_code} — verifique se sua chave CGU_API_KEY está salva corretamente nos Secrets do Streamlit Cloud."
             if resp.status_code != 200:
-                return pd.DataFrame(), f"HTTP {resp.status_code}"
+                return pd.DataFrame(), f"CGU retornou HTTP {resp.status_code}"
             dados = resp.json()
             if not dados:
                 break
@@ -590,7 +913,7 @@ def buscar_emendas_cgu(ano: int, nome_autor: str, token_cgu: str):
 def buscar_convenios_cgu(codigo_ibge: str, data_ini_br: str, data_fim_br: str, token_cgu: str):
     if not token_cgu:
         return pd.DataFrame(), "Token não informado."
-    headers = {"Accept": "application/json", "chave-api-dados": token_cgu}
+    headers = {"Accept": "application/json", "chave-api-dados": token_cgu, "User-Agent": HEADERS_APP["User-Agent"]}
     todos = []
     for pagina in range(1, 6):
         try:
@@ -600,10 +923,10 @@ def buscar_convenios_cgu(codigo_ibge: str, data_ini_br: str, data_fim_br: str, t
                 params={"codigoIBGE": codigo_ibge, "dataInicial": data_ini_br, "dataFinal": data_fim_br, "pagina": pagina},
                 timeout=20,
             )
-            if resp.status_code == 401:
-                return pd.DataFrame(), "Chave da CGU inválida."
+            if resp.status_code in (401, 403):
+                return pd.DataFrame(), f"CGU retornou HTTP {resp.status_code} — verifique sua chave CGU_API_KEY em Secrets."
             if resp.status_code != 200:
-                return pd.DataFrame(), f"HTTP {resp.status_code}"
+                return pd.DataFrame(), f"CGU retornou HTTP {resp.status_code}"
             dados = resp.json()
             if not dados:
                 break
@@ -622,6 +945,8 @@ def buscar_licitacoes_pncp(codigo_ibge: str, cnpj_orgao: str, dt_ini: date, dt_f
     vistos = set()
     todos = []
     avisos = []
+    bloqueio_403 = False
+
     for d_ini, d_fim in janelas:
         for mod in modalidades:
             pagina = 1
@@ -635,11 +960,14 @@ def buscar_licitacoes_pncp(codigo_ibge: str, cnpj_orgao: str, dt_ini: date, dt_f
                     "tamanhoPagina": 50,
                 }
                 try:
-                    resp = requests.get(url, params=params, timeout=20)
+                    resp = requests.get(url, params=params, headers=HEADERS_BROWSER, timeout=20)
                     if resp.status_code == 204:
                         break
+                    if resp.status_code == 403:
+                        bloqueio_403 = True
+                        break
                     if resp.status_code != 200:
-                        avisos.append(f"Janela {d_ini}-{d_fim} mod {mod}: HTTP {resp.status_code}")
+                        avisos.append(f"PNCP janela {d_ini}-{d_fim}: HTTP {resp.status_code}")
                         break
                     dados = resp.json()
                     lista = dados.get("data", [])
@@ -656,6 +984,13 @@ def buscar_licitacoes_pncp(codigo_ibge: str, cnpj_orgao: str, dt_ini: date, dt_f
                 except Exception as e:
                     avisos.append(str(e))
                     break
+            if bloqueio_403:
+                break
+        if bloqueio_403:
+            break
+
+    if bloqueio_403:
+        avisos.insert(0, "PNCP (/contratacoes/publicacao) bloqueou o servidor estrangeiro da nuvem com HTTP 403. Use a opção TCE-RS LicitaCon abaixo!")
     return todos, avisos
 
 
@@ -676,7 +1011,7 @@ def buscar_contratos_pncp(cnpj_orgao: str, dt_ini: date, dt_fim: date):
                 "tamanhoPagina": 50,
             }
             try:
-                resp = requests.get(url, params=params, timeout=20)
+                resp = requests.get(url, params=params, headers=HEADERS_BROWSER, timeout=20)
                 if resp.status_code == 204 or resp.status_code != 200:
                     break
                 dados = resp.json()
@@ -701,9 +1036,9 @@ def buscar_multi24_receitas(exercicio: int):
     url = f"{MULTI24_BASE}/transparencia/dados-abertos/receita/index"
     payload = {"exercicio": int(exercicio), "codigo": None, "complemento_stn": None, "recurso_stn": None}
     try:
-        resp = requests.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=30)
+        resp = requests.post(url, json=payload, headers={"Content-Type": "application/json", "User-Agent": HEADERS_APP["User-Agent"]}, timeout=30)
         if resp.status_code != 200:
-            return pd.DataFrame(), f"HTTP {resp.status_code}"
+            return pd.DataFrame(), f"Prefeitura Multi24 retornou HTTP {resp.status_code}"
         resp.encoding = resp.apparent_encoding or "utf-8"
         raiz = ET.fromstring(resp.text.strip())
         linhas = []
@@ -725,9 +1060,9 @@ def buscar_multi24_razao(exercicio: int, limit: int = 500, offset: int = 0):
     url = f"{MULTI24_BASE}/transparencia/dados-abertos/razao/razao_receita_despesa"
     payload = {"exercicio": int(exercicio), "classificacao_inicial": None, "classificacao_final": None, "limit": int(limit), "offset": int(offset)}
     try:
-        resp = requests.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=40)
+        resp = requests.post(url, json=payload, headers={"Content-Type": "application/json", "User-Agent": HEADERS_APP["User-Agent"]}, timeout=40)
         if resp.status_code != 200:
-            return pd.DataFrame(), f"HTTP {resp.status_code}"
+            return pd.DataFrame(), f"Prefeitura Multi24 retornou HTTP {resp.status_code}"
         resp.encoding = resp.apparent_encoding or "utf-8"
         raiz = ET.fromstring(resp.text.strip())
         df = pd.DataFrame([{f.tag: (f.text or "").strip() for f in lanc} for lanc in raiz.findall(".//lancamento")])
@@ -739,25 +1074,11 @@ def buscar_multi24_razao(exercicio: int, limit: int = 500, offset: int = 0):
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def consultar_cnpj_brasilapi(cnpj: str):
-    cnpj_limpo = normalizar_documento(cnpj)
-    if len(cnpj_limpo) != 14:
-        return None
-    try:
-        resp = requests.get(f"https://brasilapi.com.br/api/cnpj/v1/{cnpj_limpo}", timeout=15)
-        if resp.status_code == 200:
-            return resp.json()
-    except Exception:
-        pass
-    return None
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
 def consultar_sancoes_cgu(cnpj_ou_cpf: str, token_cgu: str):
     doc = normalizar_documento(cnpj_ou_cpf)
     if not token_cgu or len(doc) < 11:
         return []
-    headers = {"Accept": "application/json", "chave-api-dados": token_cgu}
+    headers = {"Accept": "application/json", "chave-api-dados": token_cgu, "User-Agent": HEADERS_APP["User-Agent"]}
     achados = []
     for cadastro in ("ceis", "cnep"):
         try:
@@ -962,10 +1283,10 @@ def exibir_dossie_empresa(doc: str, nome_credor: str, df_calc: pd.DataFrame, emp
 # ==============================================================================
 # INTERFACE PRINCIPAL
 # ==============================================================================
-st.title("🛡️ Fiscaliza Herval V5.2 — Controle Social Completo")
+st.title("🛡️ Fiscaliza Herval V6.2 — Controle Social Completo")
 st.markdown(
     """
-    Painel de fiscalização de **Santa Maria do Herval/RS**: cruza **Gastos (TCE-RS)**, **Saúde Fiscal/LRF (SICONFI)**, **Emendas PIX (Transferegov)**, **Licitações (PNCP)**, **Portal da Prefeitura (Multi24)**, **Receita Federal** e **Lista Suja (CGU)**.
+    Painel de fiscalização de **Santa Maria do Herval/RS**: cruza **Gastos (TCE-RS)**, **Saúde Fiscal/LRF (SICONFI)**, **Emendas PIX (Transferegov)**, **Licitações (PNCP)**, **Obras Públicas**, **Eleições (TSE)**, **Diários Oficiais**, **Receita Federal** e **Lista Suja (CGU)**.
     > **Princípio de Auditoria:** Os alertas apontam *indícios que merecem conferência documental e pedido de esclarecimento*, nunca sentença prévia.
     """
 )
@@ -977,32 +1298,33 @@ with st.sidebar:
 
     hoje = date.today()
     ano_ref = st.selectbox("Ano do Raio-X (Empenhos / SICONFI / TCE-RS)", [hoje.year, hoje.year - 1, hoje.year - 2, 2023])
-    data_ini = st.date_input("Data inicial (PNCP / Convênios)", value=date(hoje.year, 1, 1))
-    data_fim = st.date_input("Data final (PNCP / Convênios)", value=hoje)
+    data_ini = st.date_input("Data inicial (PNCP / Convênios / Diários)", value=date(hoje.year, 1, 1))
+    data_fim = st.date_input("Data final (PNCP / Convênios / Diários)", value=hoje)
 
     st.divider()
     st.subheader("🔑 Chave Portal da Transparência (CGU)")
     chave_salva = obter_chave_cgu_salva()
-    token_cgu = st.text_input("Token da API", value=chave_salva, type="password")
+    token_cgu = st.text_input("Token da API", value=chave_salva, type="password").strip()
     if token_cgu:
         st.success("Chave CGU ativa!")
     else:
         st.warning("Sem chave CGU (CEIS/CNEP/Convênios desativados).")
 
     st.divider()
-    st.caption(f"**IBGE:** {IBGE_SMH} | **CNPJ:** {orgao_info['cnpj']} | **TCE-RS:** {orgao_info['tce_rs']}")
+    st.caption(f"**IBGE:** {IBGE_SMH} | **TSE:** {TSE_SMH} | **TCE-RS:** {orgao_info['tce_rs']}")
 
-aba1, aba2, aba3, aba4, aba5, aba6 = st.tabs([
-    "🚨 Central de Alertas & Auditoria",
-    "🌡️ Termômetro Fiscal & Comparação",
-    "💰 Emendas & Emendas PIX",
-    "📢 Licitações & Contratos (2024–2026)",
-    "🏦 Portal da Prefeitura (Multi24)",
-    "📊 Bases Brutas (TCE-RS)",
+aba1, aba2, aba3, aba4, aba5, aba6, aba7 = st.tabs([
+    "🚨 Central de Alertas",
+    "🌡️ Termômetro Fiscal",
+    "💰 Emendas & PIX",
+    "📢 Licitações & Contratos",
+    "🏗️ Obras Públicas",
+    "🗳️ Eleições & Doadores",
+    "📰 Diários & Prefeitura",
 ])
 
 # ------------------------------------------------------------------------------
-# ABA 1: CENTRAL DE ALERTAS, REDE SOCIETÁRIA & GERADOR LAI
+# ABA 1: CENTRAL DE ALERTAS
 # ------------------------------------------------------------------------------
 with aba1:
     st.subheader(f"Radar de Auditoria Automática — {orgao_nome} ({ano_ref})")
@@ -1054,7 +1376,7 @@ with aba1:
             top_credores = credores.head(qtd_top_auditar).copy()
             cache_rf = {}
             cache_sanc = {}
-            barra = st.progress(0, text="Consultando Receita Federal e Lista Suja CGU...")
+            barra = st.progress(0, text="Consultando Receita Federal (BrasilAPI/MinhaReceita/CNPJ.ws) e CGU...")
 
             for idx, (_, row) in enumerate(top_credores.iterrows()):
                 doc = row["_DOC"]
@@ -1146,7 +1468,6 @@ with aba1:
 
         st.divider()
         st.markdown("## 📂 Inspecionar Empenhos, Mapa e Gerar Pedido de Informação (LAI)")
-        st.caption("Clique na empresa abaixo para abrir todos os empenhos, ver a fachada no Google Maps e gerar um ofício pronto.")
 
         alertadas = df_cruz[df_cruz["Nivel"] >= 1].sort_values(["Nivel", "Reservado (Empenhado)"], ascending=[False, False])
         if alertadas.empty:
@@ -1225,7 +1546,7 @@ with aba1:
             st.download_button("📥 Baixar Relatório Completo (Excel / CSV)", csv_cruz, f"alertas_smh_{ano_usado}.csv", "text/csv")
 
 # ------------------------------------------------------------------------------
-# ABA 2: TERMÔMETRO FISCAL & COMPARAÇÃO LIVRE DE MUNICÍPIOS DO RS
+# ABA 2: TERMÔMETRO FISCAL
 # ------------------------------------------------------------------------------
 with aba2:
     st.subheader(f"🌡️ Termômetro Fiscal da Cidade — Santa Maria do Herval ({ano_ref})")
@@ -1268,15 +1589,11 @@ with aba2:
         meta = st.session_state["siconfi_meta"]
 
         if meta["per_rreo"] and meta["per_rreo"] < 6:
-            st.info(
-                f"📅 **Relatório oficial encontrado:** `{meta['tipo_rreo']}` — **{meta['per_rreo']}º Bimestre de {meta['ano']}** "
-                f"(o fechamento anual obrigatório dos 25% e 15% ocorre no 6º Bimestre)."
-            )
+            st.info(f"📅 **Relatório oficial:** `{meta['tipo_rreo']}` — **{meta['per_rreo']}º Bimestre de {meta['ano']}**.")
         elif meta["per_rreo"] == 6:
-            st.success(f"📅 **Relatório oficial encontrado:** `{meta['tipo_rreo']}` — **Exercício FECHADO (6º Bimestre de {meta['ano']})**.")
+            st.success(f"📅 **Relatório oficial:** `{meta['tipo_rreo']}` — **Exercício FECHADO (6º Bimestre de {meta['ano']})**.")
 
         c1, c2, c3, c4 = st.columns(4)
-
         with c1:
             ed = ind["pct_educacao"]
             if ed is None:
@@ -1285,7 +1602,6 @@ with aba2:
                 st.metric("📚 Educação (Mín. 25%)", f"{ed:.2f}%", "🟢 Dentro do mínimo")
             else:
                 st.metric("📚 Educação (Mín. 25%)", f"{ed:.2f}%", "🔴 Abaixo de 25%", delta_color="inverse")
-
         with c2:
             sa = ind["pct_saude"]
             if sa is None:
@@ -1294,7 +1610,6 @@ with aba2:
                 st.metric("🏥 Saúde (Mín. 15%)", f"{sa:.2f}%", "🟢 Dentro do mínimo")
             else:
                 st.metric("🏥 Saúde (Mín. 15%)", f"{sa:.2f}%", "🔴 Abaixo de 15%", delta_color="inverse")
-
         with c3:
             pe = ind["pct_pessoal"]
             if pe is None:
@@ -1302,12 +1617,11 @@ with aba2:
             elif pe >= 54.0:
                 st.metric("👥 Folha Prefeitura (Máx. 54%)", f"{pe:.2f}%", "🔴 Estourou teto LRF", delta_color="inverse")
             elif pe >= 51.3:
-                st.metric("👥 Folha Prefeitura (Máx. 54%)", f"{pe:.2f}%", "🟠 Limite Prudencial (51,3%)", delta_color="inverse")
+                st.metric("👥 Folha Prefeitura (Máx. 54%)", f"{pe:.2f}%", "🟠 Prudencial (51,3%)", delta_color="inverse")
             elif pe >= 48.6:
                 st.metric("👥 Folha Prefeitura (Máx. 54%)", f"{pe:.2f}%", "🟡 Alerta LRF (48,6%)", delta_color="inverse")
             else:
                 st.metric("👥 Folha Prefeitura (Máx. 54%)", f"{pe:.2f}%", "🟢 Regular (< 48,6%)")
-
         with c4:
             pl = ind_leg["pct_pessoal"]
             if pl is None:
@@ -1320,10 +1634,7 @@ with aba2:
                 st.metric("🏛️ Folha Câmara (Máx. 6%)", f"{pl:.2f}%", "🟢 Regular (< 5,4%)")
 
         if ind["rcl_valor"]:
-            st.caption(
-                f"💵 **Receita Corrente Líquida (RCL — 12 meses):** {formatar_reais(ind['rcl_valor'])} | "
-                f"**Folha Prefeitura ({meta['rgf_e']}):** {formatar_reais(ind['dtp_valor'])}"
-            )
+            st.caption(f"💵 **RCL (12 meses):** {formatar_reais(ind['rcl_valor'])} | **Folha Prefeitura ({meta['rgf_e']}):** {formatar_reais(ind['dtp_valor'])}")
 
         st.divider()
         st.markdown("### 🍰 Para onde foi o dinheiro? (Gastos por Área — RREO Anexo 02)")
@@ -1333,45 +1644,27 @@ with aba2:
             with col_g1:
                 st.bar_chart(df_ar.set_index("Área")["A cada R$ 100 gastos"])
             with col_g2:
-                st.dataframe(
-                    df_ar,
-                    use_container_width=True,
-                    column_config={"Gasto Empenhado (R$)": st.column_config.NumberColumn(format="R$ %.2f")},
-                )
-        else:
-            st.info("Detalhamento por área (Anexo 02) não consta neste relatório específico.")
+                st.dataframe(df_ar, use_container_width=True, column_config={"Gasto Empenhado (R$)": st.column_config.NumberColumn(format="R$ %.2f")})
 
         with st.expander("📋 Conferir números detalhados oficiais (Anexos 08, 12, 14 e RGF Pessoal)"):
             if not ind["df_anexo08"].empty:
-                st.markdown("**Educação (RREO Anexo 08):**")
                 st.dataframe(ind["df_anexo08"][["conta", "coluna", "valor"]].head(80), use_container_width=True)
             if not ind["df_anexo12"].empty:
-                st.markdown("**Saúde (RREO Anexo 12):**")
                 st.dataframe(ind["df_anexo12"][["conta", "coluna", "valor"]].head(80), use_container_width=True)
             if not ind["df_anexo14"].empty:
-                st.markdown("**Demonstrativo Simplificado (RREO Anexo 14):**")
                 st.dataframe(ind["df_anexo14"][["conta", "coluna", "valor"]].head(80), use_container_width=True)
             if not ind["df_rgf01"].empty:
-                st.markdown("**Folha de Pessoal Prefeitura (RGF Anexo 01):**")
                 st.dataframe(ind["df_rgf01"][["conta", "coluna", "valor"]].head(40), use_container_width=True)
 
-    # Comparação Regional com ESCOLHA LIVRE entre todos os municípios do RS
     st.divider()
     st.markdown("### ⚖️ Comparação Regional: Escolha os Municípios do Rio Grande do Sul")
-    st.caption("Digite o nome de qualquer município do RS para comparar com Santa Maria do Herval (máximo de 8 por consulta).")
-
     municipios_rs = buscar_municipios_rs_ibge()
     padrao_cidades = [c for c in ["Santa Maria do Herval", "Morro Reuter", "Picada Café", "Presidente Lucena"] if c in municipios_rs]
-    cidades_escolhidas = st.multiselect(
-        "Municípios para comparar:",
-        options=list(municipios_rs.keys()),
-        default=padrao_cidades,
-        max_selections=8,
-    )
+    cidades_escolhidas = st.multiselect("Municípios para comparar (máx. 8):", options=list(municipios_rs.keys()), default=padrao_cidades, max_selections=8)
 
     if st.button("⚖️ Comparar Municípios Selecionados agora"):
         if not cidades_escolhidas:
-            st.warning("Selecione pelo menos 1 município acima para comparar.")
+            st.warning("Selecione pelo menos 1 município.")
         else:
             linhas_comp = []
             barra_c = st.progress(0, text="Buscando dados no SICONFI...")
@@ -1402,34 +1695,22 @@ with aba2:
                     "RCL 12 meses (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
                 },
             )
-            st.bar_chart(
-                df_comp.set_index("Município")[["Educação (%) [Mín 25%]", "Saúde (%) [Mín 15%]", "Folha Prefeitura (%) [Máx 54%]"]]
-            )
-            st.download_button(
-                "📥 Baixar Comparação Regional (Excel / CSV)",
-                df_comp.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"),
-                f"comparacao_regional_{ano_siconfi}.csv",
-                "text/csv",
-            )
+            st.bar_chart(df_comp.set_index("Município")[["Educação (%) [Mín 25%]", "Saúde (%) [Mín 15%]", "Folha Prefeitura (%) [Máx 54%]"]])
+            st.download_button("📥 Baixar Comparação (CSV)", df_comp.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"), f"comparacao_regional_{ano_siconfi}.csv", "text/csv")
 
 # ------------------------------------------------------------------------------
 # ABA 3: EMENDAS PARLAMENTARES & EMENDAS PIX
 # ------------------------------------------------------------------------------
 with aba3:
     st.subheader("💰 Rastreamento de Emendas Parlamentares, Emendas PIX e Convênios Federais")
-    st.markdown(
-        "Acompanhe o dinheiro enviado por deputados e senadores para **Santa Maria do Herval/RS**: "
-        "quem destinou, qual era a promessa (objeto), se o Plano de Trabalho foi aprovado e quanto já caiu na conta."
-    )
-
     st.markdown("### 1️⃣ Emendas PIX — Transferências Especiais (Transferegov, 100% aberto)")
     if st.button("🔎 Buscar Emendas PIX de Santa Maria do Herval", type="primary"):
-        with st.spinner("Consultando API oficial do Transferegov..."):
+        with st.spinner("Consultando Transferegov..."):
             df_pix, url_pix, err_pix = buscar_emendas_pix_transferegov("SANTA MARIA DO HERVAL", "RS")
         if err_pix:
             st.error(f"Erro ao consultar Transferegov: {err_pix}")
         elif df_pix.empty:
-            st.info("Nenhuma Transferência Especial (Emenda PIX) retornada para Santa Maria do Herval neste filtro.")
+            st.info("Nenhuma Transferência Especial (Emenda PIX) retornada para Santa Maria do Herval.")
         else:
             st.session_state["df_pix"] = df_pix
             st.session_state["url_pix"] = url_pix
@@ -1449,45 +1730,30 @@ with aba3:
             m2.metric("Valor Previsto Total", formatar_reais(df_pix[col_vp].apply(converter_numero).sum()))
         if col_vr:
             m3.metric("Valor Já Repassado", formatar_reais(df_pix[col_vr].apply(converter_numero).sum()))
-
         if col_pt:
             pendentes = df_pix[~df_pix[col_pt].astype(str).str.upper().str.contains("APROVAD|CONCLU", na=False)]
             if not pendentes.empty:
                 st.warning(f"🟠 Atenção: **{len(pendentes)}** Emenda(s) PIX com Plano de Trabalho não aprovado/pendente/em análise.")
 
         st.dataframe(df_pix, use_container_width=True)
-        st.download_button(
-            "📥 Baixar Emendas PIX (Excel / CSV)",
-            df_pix.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"),
-            "emendas_pix_smh.csv",
-            "text/csv",
-        )
+        st.download_button("📥 Baixar Emendas PIX (CSV)", df_pix.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"), "emendas_pix_smh.csv", "text/csv")
 
     st.divider()
     st.markdown("### 2️⃣ Convênios Federais & Emendas por Parlamentar (CGU)")
     if not token_cgu:
-        st.info("Informe sua chave da CGU na barra lateral (ou em `.streamlit/secrets.toml`) para liberar Convênios Federais, Emendas por Deputado e Lista Suja.")
+        st.info("Informe sua chave da CGU na barra lateral para liberar Convênios, Emendas por Deputado e Lista Suja.")
     else:
         col_cgu1, col_cgu2 = st.columns(2)
         with col_cgu1:
-            st.markdown("#### 💸 Convênios Federais para Santa Maria do Herval")
             if st.button("🔎 Buscar Convênios (IBGE 4316956)"):
                 df_cv, err_cv = buscar_convenios_cgu(IBGE_SMH, data_ini.strftime("%d/%m/%Y"), data_fim.strftime("%d/%m/%Y"), token_cgu)
                 if err_cv:
                     st.error(err_cv)
                 elif df_cv.empty:
-                    st.info("Nenhum convênio encontrado nesse período (tente ampliar a Data Inicial na barra lateral, ex: 01/01/2020).")
+                    st.info("Nenhum convênio encontrado nesse período (tente ampliar a Data Inicial na barra lateral).")
                 else:
                     st.dataframe(df_cv, use_container_width=True)
-                    st.download_button(
-                        "📥 Baixar Convênios (CSV)",
-                        df_cv.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"),
-                        "convenios_smh_cgu.csv",
-                        "text/csv",
-                    )
-
         with col_cgu2:
-            st.markdown("#### 🏛️ Pesquisar Emendas por Deputado/Senador (CGU)")
             autor_busca = st.text_input("Nome do Parlamentar:")
             if st.button("🔎 Buscar Emendas do Parlamentar"):
                 df_em, err_em = buscar_emendas_cgu(ano_ref, autor_busca, token_cgu)
@@ -1498,9 +1764,7 @@ with aba3:
                 else:
                     st.dataframe(df_em, use_container_width=True)
 
-        st.divider()
-        st.markdown("#### 🚨 Consulta Avulsa na Lista Suja Federal (CEIS / CNEP)")
-        doc_av = st.text_input("Digite qualquer CPF ou CNPJ para checar se está punido no Governo Federal:")
+        doc_av = st.text_input("Consulta avulsa na Lista Suja (CEIS/CNEP) — digite CPF ou CNPJ:")
         if st.button("🔍 Consultar Lista Suja"):
             ach = consultar_sancoes_cgu(doc_av, token_cgu)
             if ach:
@@ -1513,7 +1777,6 @@ with aba3:
 # ------------------------------------------------------------------------------
 with aba4:
     st.subheader("Licitações e Contratos (2024–2026) — PNCP + TCE-RS LicitaCon")
-
     modo_aba4 = st.radio(
         "Escolha a consulta:",
         [
@@ -1525,103 +1788,295 @@ with aba4:
     )
 
     if modo_aba4.startswith("PNCP"):
-        mods_escolhidas = st.multiselect(
-            "Modalidades PNCP",
-            options=list(MODALIDADES_PNCP.keys()),
-            default=[4, 6, 8, 9, 12],
-            format_func=lambda x: MODALIDADES_PNCP[x],
-        )
+        mods_escolhidas = st.multiselect("Modalidades PNCP", options=list(MODALIDADES_PNCP.keys()), default=[4, 6, 8, 9, 12], format_func=lambda x: MODALIDADES_PNCP[x])
         if st.button("🔎 Buscar no PNCP (Editais + Contratos)", type="primary"):
-            with st.spinner("Consultando PNCP em janelas de 90 dias..."):
+            with st.spinner("Consultando PNCP..."):
                 lics, avisos = buscar_licitacoes_pncp(IBGE_SMH, orgao_info["cnpj"], data_ini, data_fim, mods_escolhidas)
                 cons = buscar_contratos_pncp(orgao_info["cnpj"], data_ini, data_fim)
-
-            if avisos:
-                st.caption(f"Avisos técnicos da API: {' ; '.join(avisos[:3])}")
-
-            st.markdown(f"#### 📢 Editais/Compras encontrados no PNCP: **{len(lics)}**")
+            for av in avisos[:3]:
+                st.warning(av)
+            st.markdown(f"#### 📢 Editais/Compras no PNCP: **{len(lics)}**")
             if lics:
-                linhas = []
-                for l in lics:
-                    val_est = float(l.get("valorTotalEstimado") or 0)
-                    mod_nome = l.get("modalidadeNome", "")
-                    alerta = "🟠 Compra direta >= R$ 50 mil (conferir justificativa)" if ("Dispensa" in mod_nome or "Inexigibilidade" in mod_nome) and val_est >= 50000 else "🟢 Regular"
-                    linhas.append({
-                        "Alerta": alerta,
-                        "Publicação": str(l.get("dataPublicacaoPncp", ""))[:10],
-                        "Órgão": (l.get("orgaoEntidade") or {}).get("razaoSocial", ""),
-                        "Modalidade": mod_nome,
-                        "Valor Estimado": val_est,
-                        "Valor Homologado": float(l.get("valorTotalHomologado") or 0),
-                        "Objeto": l.get("objetoCompra", ""),
-                        "Link PNCP": montar_link_pncp(l.get("numeroControlePNCP", ""), "editais"),
-                    })
-                df_p = pd.DataFrame(linhas).sort_values("Publicação", ascending=False)
-                st.dataframe(df_p, use_container_width=True, column_config={"Link PNCP": st.column_config.LinkColumn("Abrir no PNCP")})
+                linhas = [{
+                    "Alerta": "🟠 Compra direta >= R$ 50 mil" if ("Dispensa" in l.get("modalidadeNome", "") or "Inexigibilidade" in l.get("modalidadeNome", "")) and float(l.get("valorTotalEstimado") or 0) >= 50000 else "🟢 Regular",
+                    "Publicação": str(l.get("dataPublicacaoPncp", ""))[:10],
+                    "Órgão": (l.get("orgaoEntidade") or {}).get("razaoSocial", ""),
+                    "Modalidade": l.get("modalidadeNome", ""),
+                    "Valor Estimado": float(l.get("valorTotalEstimado") or 0),
+                    "Valor Homologado": float(l.get("valorTotalHomologado") or 0),
+                    "Objeto": l.get("objetoCompra", ""),
+                    "Link PNCP": montar_link_pncp(l.get("numeroControlePNCP", ""), "editais"),
+                } for l in lics]
+                st.dataframe(pd.DataFrame(linhas).sort_values("Publicação", ascending=False), use_container_width=True, column_config={"Link PNCP": st.column_config.LinkColumn("Abrir no PNCP")})
 
-            st.markdown(f"#### 📄 Contratos encontrados no PNCP: **{len(cons)}**")
+            st.markdown(f"#### 📄 Contratos no PNCP: **{len(cons)}**")
             if cons:
-                linhas_c = []
-                for c in cons:
-                    linhas_c.append({
-                        "Assinatura": str(c.get("dataAssinatura") or c.get("dataPublicacaoPncp") or "")[:10],
-                        "Fornecedor": c.get("nomeRazaoSocialFornecedor", ""),
-                        "CNPJ/CPF": c.get("niFornecedor", ""),
-                        "Valor": float(c.get("valorGlobal") or c.get("valorInicial") or 0),
-                        "Objeto": c.get("objetoContrato", ""),
-                        "Link PNCP": montar_link_pncp(c.get("numeroControlePNCP", ""), "contratos"),
-                    })
-                df_cp = pd.DataFrame(linhas_c).sort_values("Assinatura", ascending=False)
-                st.dataframe(df_cp, use_container_width=True, column_config={"Link PNCP": st.column_config.LinkColumn("Abrir no PNCP")})
+                linhas_c = [{
+                    "Assinatura": str(c.get("dataAssinatura") or c.get("dataPublicacaoPncp") or "")[:10],
+                    "Fornecedor": c.get("nomeRazaoSocialFornecedor", ""),
+                    "CNPJ/CPF": c.get("niFornecedor", ""),
+                    "Valor": float(c.get("valorGlobal") or c.get("valorInicial") or 0),
+                    "Objeto": c.get("objetoContrato", ""),
+                    "Link PNCP": montar_link_pncp(c.get("numeroControlePNCP", ""), "contratos"),
+                } for c in cons]
+                st.dataframe(pd.DataFrame(linhas_c).sort_values("Assinatura", ascending=False), use_container_width=True, column_config={"Link PNCP": st.column_config.LinkColumn("Abrir no PNCP")})
 
     elif "Por Órgão" in modo_aba4:
         tipo_lc = st.selectbox("Tipo", ["licitacao", "contrato"])
-        if st.button("📥 Carregar LicitaCon por Órgão (Ordenado 2026 → 2016)", type="primary"):
-            with st.spinner("Baixando e ordenando do mais recente para o mais antigo..."):
-                df_lc, url_lc, err_lc = buscar_licitacon_por_orgao(tipo_lc, orgao_info["tce_rs"])
+        if st.button("📥 Carregar LicitaCon por Órgão", type="primary"):
+            df_lc, url_lc, err_lc = buscar_licitacon_por_orgao(tipo_lc, orgao_info["tce_rs"])
             if err_lc or df_lc.empty:
                 st.error(f"Erro: {err_lc}")
             else:
                 col_ano = encontrar_coluna(df_lc, ["ANO_LICITACAO", "ANO_CONTRATO", "NR_ANO_CONTRATO", "ANO"])
                 if col_ano:
                     df_lc = df_lc.sort_values(col_ano, ascending=False)
-                    anos_unicos = sorted(df_lc[col_ano].dropna().unique().tolist(), reverse=True)
-                    st.info(f"Anos presentes neste arquivo: **{', '.join(anos_unicos)}**")
                 st.markdown(f"🔗 **Fonte:** [{url_lc}]({url_lc})")
                 st.dataframe(df_lc.head(500), use_container_width=True)
-
     else:
         col_a1, col_a2 = st.columns(2)
-        tipo_anual = col_a1.selectbox("Tipo de registro", ["licitacao", "contrato"])
+        tipo_anual = col_a1.selectbox("Tipo", ["licitacao", "contrato"])
         ano_consolidado = col_a2.selectbox("Ano Consolidado TCE-RS", [2026, 2025, 2024])
-        if st.button("📥 Baixar Consolidado Anual e Filtrar Santa Maria do Herval", type="primary"):
-            with st.spinner(f"Baixando base estadual de {ano_consolidado} do TCE-RS..."):
-                df_an, url_an, err_an = buscar_licitacon_consolidado_ano(tipo_anual, ano_consolidado, orgao_info["tce_rs"])
+        if st.button("📥 Baixar Consolidado Anual (SMH)", type="primary"):
+            df_an, url_an, err_an = buscar_licitacon_consolidado_ano(tipo_anual, ano_consolidado, orgao_info["tce_rs"])
             if err_an:
-                st.error(f"Erro ao carregar: {err_an}")
+                st.error(f"Erro: {err_an}")
             elif df_an.empty:
-                st.info(f"Nenhum registro encontrado para o órgão {orgao_info['tce_rs']} no consolidado de {ano_consolidado}.")
+                st.info(f"Nenhum registro encontrado em {ano_consolidado}.")
             else:
-                st.success(f"{len(df_an)} registro(s) de Santa Maria do Herval encontrados em {ano_consolidado}!")
-                st.markdown(f"🔗 **Fonte:** [{url_an}]({url_an})")
+                st.success(f"{len(df_an)} registro(s) encontrados!")
                 st.dataframe(df_an, use_container_width=True)
-                st.download_button(
-                    f"📥 Baixar {tipo_anual}_{ano_consolidado}_smh.csv",
-                    df_an.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"),
-                    f"{tipo_anual}_{ano_consolidado}_smh.csv",
-                    "text/csv",
-                )
+                st.download_button("📥 Baixar CSV", df_an.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"), f"{tipo_anual}_{ano_consolidado}_smh.csv", "text/csv")
 
 # ------------------------------------------------------------------------------
-# ABA 5: API DA PREFEITURA (MULTI24 XML)
+# ABA 5: OBRAS PÚBLICAS
 # ------------------------------------------------------------------------------
 with aba5:
-    st.subheader(f"Portal da Prefeitura (Multi24 XML) — {ano_ref}")
-    c_m1, c_m2 = st.columns(2)
+    st.subheader(f"🏗️ Fiscalização de Obras, Reformas e Pavimentação — {orgao_nome} ({ano_ref})")
 
+    st.markdown("### 1️⃣ Obras e Engenharia nos Gastos Reais do Município (TCE-RS — Sempre Disponível)")
+    if st.button(f"🏗️ Rastrear Obras e Reformas em {ano_ref} (TCE-RS)", type="primary"):
+        with st.spinner(f"Buscando empenhos de obras em {ano_ref} no TCE-RS..."):
+            df_emp_ob, url_emp_ob, err_emp_ob = buscar_empenhos_tcers(ano_ref, orgao_info["tce_rs"])
+        if err_emp_ob or df_emp_ob.empty:
+            st.warning(f"Empenhos de {ano_ref} indisponíveis: {err_emp_ob}. Tente o ano anterior na barra lateral.")
+        else:
+            col_hist = encontrar_coluna(df_emp_ob, ["Historico", "HISTORICO", "DS_HISTORICO", "DESCRICAO"])
+            col_val = encontrar_coluna(df_emp_ob, ["Vl_Empenho", "VL_EMPENHO", "VL_EMPENHADO"])
+            col_pag = encontrar_coluna(df_emp_ob, ["Vl_Pagamento", "VL_PAGAMENTO", "VL_PAGO"])
+            col_nom = encontrar_coluna(df_emp_ob, ["Nm_Credor", "NM_CREDOR", "NO_CREDOR"])
+            col_doc = encontrar_coluna(df_emp_ob, ["Cnpj_Cpf", "CNPJ_CPF", "CGC_CPF_CREDOR", "NR_CPF_CNPJ_CREDOR"])
+
+            if col_hist:
+                masc_ob = df_emp_ob[col_hist].astype(str).str.upper().str.contains(TERMOS_OBRAS, na=False)
+                df_ob_loc = df_emp_ob[masc_ob].copy()
+            else:
+                df_ob_loc = df_emp_ob.copy()
+
+            st.session_state["df_ob_loc"] = df_ob_loc
+            st.session_state["ob_loc_meta"] = (url_emp_ob, col_val, col_pag, col_nom, col_doc)
+
+    if "df_ob_loc" in st.session_state:
+        df_ob_loc = st.session_state["df_ob_loc"]
+        url_ob_l, col_val, col_pag, col_nom, col_doc = st.session_state["ob_loc_meta"]
+        st.markdown(f"🔗 **Fonte oficial TCE-RS:** [{url_ob_l}]({url_ob_l})")
+
+        v_tot = df_ob_loc[col_val].apply(converter_numero).sum() if col_val else 0
+        p_tot = df_ob_loc[col_pag].apply(converter_numero).sum() if col_pag else 0
+        k1, k2, k3 = st.columns(3)
+        k1.metric("Empenhos de Obras/Engenharia", len(df_ob_loc))
+        k2.metric("Reservado (Empenhado)", formatar_reais(v_tot))
+        k3.metric("Pago", formatar_reais(p_tot))
+
+        filtro_ob_txt = st.text_input("Filtrar obras por rua, bairro, escola ou empreiteira:")
+        df_ob_show = df_ob_loc[df_ob_loc.astype(str).apply(lambda s: s.str.contains(filtro_ob_txt, case=False, na=False)).any(axis=1)] if filtro_ob_txt else df_ob_loc
+        st.dataframe(df_ob_show, use_container_width=True)
+        st.download_button(
+            "📥 Baixar Empenhos de Obras (Excel / CSV)",
+            df_ob_show.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"),
+            f"obras_smh_{ano_ref}.csv",
+            "text/csv",
+        )
+
+    st.divider()
+    st.markdown("### 2️⃣ Painel Federal Obrasgov.br (Em Migração Governamental 2026–2027)")
+    st.markdown("🔗 **[Abrir Painel Gerencial Oficial do Obrasgov.br](https://www.gov.br/transferegov/pt-br/obrasgov)**")
+    col_ob1, col_ob2 = st.columns(2)
+    filtro_cidade_obra = col_ob1.text_input("Filtrar município no Obrasgov:", value="SANTA MARIA DO HERVAL")
+    max_pags_obra = col_ob2.slider("Páginas no RS", 2, 10, 5)
+    if st.button("🌐 Tentar API Federal Obrasgov"):
+        with st.spinner("Consultando API Obrasgov..."):
+            lista_ob, err_ob = buscar_obrasgov_rs(max_pags_obra)
+        if err_ob:
+            st.warning(f"API Federal Obrasgov indisponível no momento ({err_ob}). Utilize a Seção 1 acima (TCE-RS).")
+        elif lista_ob:
+            df_ob_all = formatar_obras_para_tabela(lista_ob)
+            termo_ob = filtro_cidade_obra.strip().upper()
+            df_ob = df_ob_all[df_ob_all["_RAW"].str.contains(termo_ob, na=False)] if termo_ob else df_ob_all
+            st.dataframe(df_ob.drop(columns=["_RAW"]), use_container_width=True)
+
+# ------------------------------------------------------------------------------
+# ABA 6: ELEIÇÕES & DOADORES
+# ------------------------------------------------------------------------------
+with aba6:
+    st.subheader("🗳️ Eleições Municipais 2024 & Doadores de Campanha (TSE)")
+    st.markdown(
+        "Carrega **Prefeito, Vice e Vereadores** de Santa Maria do Herval (`UE 86207`). "
+        "Na nuvem, baixa automaticamente do repositório aberto oficial **`cdn.tse.jus.br`** quando a API ao vivo retornar 403."
+    )
+
+    if st.button("🗳️ Carregar Candidatos e Eleitos de Santa Maria do Herval (2024)", type="primary"):
+        with st.spinner("Buscando candidatos de Santa Maria do Herval no TSE (pode levar ~15s pelo CDN oficial)..."):
+            df_cand, origem_tse, err_cand = buscar_candidatos_tse_2024(TSE_SMH)
+        if err_cand and df_cand.empty:
+            st.error(err_cand)
+        elif df_cand.empty:
+            st.info("Nenhum candidato retornado pelo TSE.")
+        else:
+            st.session_state["df_cand_tse"] = df_cand
+            st.session_state["origem_tse"] = origem_tse
+
+    if "df_cand_tse" in st.session_state and not st.session_state["df_cand_tse"].empty:
+        df_cand = st.session_state["df_cand_tse"]
+        st.caption(f"📡 **Fonte carregada:** {st.session_state.get('origem_tse', 'TSE')}")
+        eleitos = df_cand[df_cand["Resultado"].astype(str).str.upper().str.contains("ELEITO", na=False) & ~df_cand["Resultado"].astype(str).str.upper().str.contains("NÃO ELEITO|NAO ELEITO", na=False)]
+
+        t1, t2 = st.columns(2)
+        t1.metric("Candidatos em Santa Maria do Herval (2024)", len(df_cand))
+        t2.metric("Eleitos listados", len(eleitos))
+
+        filtro_res = st.checkbox("Mostrar apenas candidatos ELEITOS", value=False)
+        df_cand_v = eleitos if filtro_res else df_cand
+
+        cols_esconder = [c for c in ["cod_cargo", "id", "num_partido"] if c in df_cand_v.columns]
+        st.dataframe(
+            df_cand_v.drop(columns=cols_esconder),
+            use_container_width=True,
+            column_config={
+                "Link TSE": st.column_config.LinkColumn("Abrir Contas e Doadores no TSE"),
+                "Total Bens Declarados": st.column_config.NumberColumn(format="R$ %.2f"),
+            },
+        )
+        st.download_button(
+            "📥 Baixar Lista de Candidatos 2024 (CSV)",
+            df_cand_v.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"),
+            "candidatos_smh_2024.csv",
+            "text/csv",
+        )
+
+        st.divider()
+        st.markdown("### 🔎 Prestação de Contas, Doadores e Cruzamento")
+        opcoes_cand = {
+            f"{r['Cargo']} — {r['Nome na Urna']} ({r['Partido']}) [{r['Resultado']}]": r
+            for _, r in df_cand_v.iterrows()
+        }
+        cand_sel_label = st.selectbox("Escolha o candidato/eleito:", list(opcoes_cand.keys()))
+        cand_row = opcoes_cand[cand_sel_label]
+        st.markdown(f"🔗 **[Clique aqui para abrir os Doadores e Bens oficiais de {cand_row['Nome na Urna']} direto no site do TSE]({cand_row['Link TSE']})**")
+
+        if st.button("💰 Tentar puxar Doadores ao vivo via API do TSE"):
+            with st.spinner("Consultando API do TSE..."):
+                det, contas, receitas, bloq = buscar_detalhe_e_contas_tse(
+                    TSE_SMH, int(cand_row["cod_cargo"]), cand_row["num_partido"], cand_row["Número"], cand_row["id"]
+                )
+            if bloq:
+                st.warning("O firewall do TSE bloqueou a consulta automática vinda da nuvem (`HTTP 403`). Use o link azul acima ou o envio de CSV abaixo.")
+            else:
+                ranking_doadores = contas.get("rankingDoadores", []) if isinstance(contas, dict) else []
+                ranking_fornec = contas.get("rankingFornecedores", []) if isinstance(contas, dict) else []
+                if ranking_doadores:
+                    st.dataframe(pd.DataFrame(ranking_doadores), use_container_width=True)
+                if ranking_fornec:
+                    st.dataframe(pd.DataFrame(ranking_fornec), use_container_width=True)
+                if receitas:
+                    st.dataframe(pd.DataFrame(receitas).head(200), use_container_width=True)
+
+    st.divider()
+    with st.expander("📂 Cruzamento Automático de Doadores via CSV Oficial do TSE (Funciona 100% na nuvem!)"):
+        st.markdown(
+            "1. Baixe em **[dadosabertos.tse.jus.br](https://dadosabertos.tse.jus.br)** o arquivo `receitas_candidatos_2024_RS.csv`.\n"
+            "2. Envie aqui abaixo para cruzar automaticamente com os fornecedores da Prefeitura (Aba 1)."
+        )
+        arq_tse = st.file_uploader("Enviar CSV de Receitas Eleitorais do TSE", type=["csv"])
+        if arq_tse is not None:
+            try:
+                df_tse_up = pd.read_csv(arq_tse, sep=";", encoding="latin1", dtype=str, nrows=80000, on_bad_lines="skip")
+                st.success(f"Arquivo lido ({len(df_tse_up)} linhas iniciais).")
+                col_ue = encontrar_coluna(df_tse_up, ["SG_UE"])
+                if col_ue and st.checkbox("Filtrar apenas Santa Maria do Herval (UE 86207)", value=True):
+                    df_tse_up = df_tse_up[df_tse_up[col_ue].astype(str).str.strip().str.lstrip("0") == TSE_SMH.lstrip("0")]
+
+                termo_tse = st.text_input("Filtrar por nome do doador, CPF/CNPJ ou candidato:")
+                df_tse_show = df_tse_up[df_tse_up.astype(str).apply(lambda s: s.str.contains(termo_tse, case=False, na=False)).any(axis=1)] if termo_tse else df_tse_up
+                st.dataframe(df_tse_show.head(300), use_container_width=True)
+
+                if "todos_credores" in st.session_state and st.button("🕸️ Cruzar Doadores deste CSV com Fornecedores da Prefeitura (Aba 1)"):
+                    col_doc_d = encontrar_coluna(df_tse_up, ["NR_CPF_CNPJ_DOADOR"])
+                    if col_doc_d:
+                        docs_pref = set(st.session_state["todos_credores"]["_DOC"].tolist())
+                        df_tse_up["_DOC_D"] = df_tse_up[col_doc_d].apply(normalizar_documento)
+                        ach = df_tse_up[df_tse_up["_DOC_D"].isin(docs_pref)]
+                        if ach.empty:
+                            st.info("Nenhuma coincidência direta por CNPJ encontrada neste recorte.")
+                        else:
+                            st.warning(f"🟠 {len(ach)} doação(ões) ligadas a CNPJs fornecedores da Prefeitura!")
+                            st.dataframe(ach, use_container_width=True)
+            except Exception as e:
+                st.error(f"Erro ao ler CSV: {e}")
+
+# ------------------------------------------------------------------------------
+# ABA 7: DIÁRIOS OFICIAIS, PORTAL DA PREFEITURA (MULTI24) & BASES TCE-RS
+# ------------------------------------------------------------------------------
+with aba7:
+    st.subheader("📰 Diários Oficiais, Portal da Prefeitura (Multi24) e Bases Brutas TCE-RS")
+
+    st.markdown("### 1️⃣ Busca em Diários Oficiais (Querido Diário + Portais Oficiais do RS)")
+    st.markdown(
+        "📌 **Canais oficiais onde Santa Maria do Herval publica atos:**  "
+        "[Diário Oficial dos Municípios do RS (FAMURS)](https://www.diariomunicipal.com.br/famurs/) | "
+        "[Portal Oficial de Santa Maria do Herval](https://www.santamariadoherval.rs.gov.br) | "
+        "[Diário Oficial do Estado (DOE-RS)](https://www.diariooficial.rs.gov.br/)"
+    )
+
+    municipios_rs_qd = buscar_municipios_rs_ibge()
+    cid_qd = st.selectbox(
+        "Município para consultar no Querido Diário:",
+        options=list(municipios_rs_qd.keys()),
+        index=list(municipios_rs_qd.keys()).index("Santa Maria do Herval") if "Santa Maria do Herval" in municipios_rs_qd else 0,
+        key="sel_cid_qd",
+    )
+    termo_qd = st.text_input("Palavra-chave para buscar nos Diários (ex: dispensa, emergencial, nomeação, aditivo):", value="dispensa")
+
+    if st.button("📰 Consultar Querido Diário"):
+        ibge_qd = municipios_rs_qd[cid_qd]
+        with st.spinner("Consultando api.queridodiario.org.br..."):
+            ok_qd, base_qd, total_qd, err_qd = verificar_cobertura_querido_diario(ibge_qd)
+        if not ok_qd:
+            st.warning(f"{err_qd} Use os links oficiais acima (FAMURS / Site Municipal).")
+        elif total_qd == 0:
+            st.info(
+                f"**{cid_qd}** ainda possui `0` edições indexadas no projeto aberto Querido Diário "
+                f"(municípios menores do RS costumam publicar direto no portal da **FAMURS** acima)."
+            )
+        else:
+            gazs, err_gz = buscar_diarios_querido_diario(base_qd, ibge_qd, termo_qd, data_ini, data_fim)
+            if err_gz:
+                st.error(f"Erro na busca: {err_gz}")
+            elif not gazs:
+                st.info(f"Nenhuma edição encontrada para '{termo_qd}' entre {data_ini} e {data_fim} (total indexado na cidade: {total_qd}).")
+            else:
+                st.success(f"{len(gazs)} edição(ões) encontrada(s)!")
+                for g in gazs:
+                    with st.expander(f"📄 {g.get('date', '')} — Edição {g.get('edition', 's/n')}"):
+                        st.markdown(f"🔗 [Abrir PDF Oficial]({g.get('url', '#')})")
+                        for exc in g.get("excerpts", []):
+                            st.markdown(f"> ...{exc}...")
+
+    st.divider()
+    st.markdown(f"### 2️⃣ Portal da Prefeitura (Multi24 XML) — {ano_ref}")
+    c_m1, c_m2 = st.columns(2)
     with c_m1:
-        st.markdown("#### 💵 Receitas Municipais")
-        if st.button("📥 Carregar Receitas da Prefeitura"):
+        if st.button("📥 Carregar Receitas da Prefeitura (Multi24)"):
             df_r, err_r = buscar_multi24_receitas(ano_ref)
             if err_r:
                 st.error(err_r)
@@ -1634,9 +2089,8 @@ with aba5:
             st.dataframe(df_r, use_container_width=True)
 
     with c_m2:
-        st.markdown("#### 📒 Razão Receita/Despesa (Empenhos)")
-        lim = st.number_input("Limite de lançamentos", 100, 2000, 500, 100)
-        if st.button("📥 Carregar Razão da Prefeitura"):
+        lim = st.number_input("Limite de lançamentos (Razão Prefeitura)", 100, 2000, 500, 100)
+        if st.button("📥 Carregar Razão da Prefeitura (Multi24)"):
             df_z, err_z = buscar_multi24_razao(ano_ref, limit=int(lim))
             if err_z:
                 st.error(err_z)
@@ -1644,27 +2098,24 @@ with aba5:
                 st.session_state["m24_raz"] = df_z
         if "m24_raz" in st.session_state and not st.session_state["m24_raz"].empty:
             df_z = st.session_state["m24_raz"]
-            filtro_z = st.text_input("Filtrar histórico (ex: DIÁRIA, COMBUSTÍVEL, OBRA):")
+            filtro_z = st.text_input("Filtrar histórico Multi24:")
             df_zv = df_z[df_z.astype(str).apply(lambda s: s.str.contains(filtro_z, case=False, na=False)).any(axis=1)] if filtro_z else df_z
             st.dataframe(df_zv, use_container_width=True)
 
-# ------------------------------------------------------------------------------
-# ABA 6: BASES BRUTAS TCE-RS
-# ------------------------------------------------------------------------------
-with aba6:
-    st.subheader(f"Bases Brutas TCE-RS — {orgao_nome} ({ano_ref})")
-    if st.button("📊 Baixar Todos os Empenhos do Ano (TCE-RS)"):
-        df_eb, url_eb, err_eb = buscar_empenhos_tcers(ano_ref, orgao_info["tce_rs"])
-        if err_eb or df_eb.empty:
-            st.warning(f"Indisponível: {err_eb}")
-        else:
-            st.markdown(f"🔗 **Fonte:** [{url_eb}]({url_eb})")
-            st.success(f"{len(df_eb)} empenhos carregados!")
-            st.dataframe(df_eb.head(500), use_container_width=True)
-            st.download_button("📥 Baixar Todos os Empenhos (CSV)", df_eb.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"), f"empenhos_{orgao_info['tce_rs']}_{ano_ref}.csv", "text/csv")
-
-    if st.button("📊 Carregar Balancete Contábil Resumido"):
-        df_b, url_b = buscar_balancete_tcers(ano_ref, orgao_info["tce_rs"])
-        if not df_b.empty:
-            st.markdown(f"🔗 **Fonte:** [{url_b}]({url_b})")
-            st.dataframe(df_b.head(500), use_container_width=True)
+    st.divider()
+    st.markdown(f"### 3️⃣ Bases Brutas TCE-RS — {orgao_nome} ({ano_ref})")
+    b1, b2 = st.columns(2)
+    with b1:
+        if st.button("📊 Baixar Todos os Empenhos (TCE-RS)"):
+            df_eb, url_eb, err_eb = buscar_empenhos_tcers(ano_ref, orgao_info["tce_rs"])
+            if err_eb or df_eb.empty:
+                st.warning(f"Indisponível: {err_eb}")
+            else:
+                st.success(f"{len(df_eb)} empenhos!")
+                st.dataframe(df_eb.head(500), use_container_width=True)
+                st.download_button("📥 Baixar CSV", df_eb.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"), f"empenhos_{orgao_info['tce_rs']}_{ano_ref}.csv", "text/csv")
+    with b2:
+        if st.button("📊 Carregar Balancete Contábil (TCE-RS)"):
+            df_b, url_b = buscar_balancete_tcers(ano_ref, orgao_info["tce_rs"])
+            if not df_b.empty:
+                st.dataframe(df_b.head(500), use_container_width=True)
