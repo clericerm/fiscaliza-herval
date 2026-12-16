@@ -1225,13 +1225,17 @@ with st.sidebar:
     data_fim = st.date_input("Data final (Convênios / Diários)", value=hoje)
 
     st.divider()
-    st.subheader("🔑 Chave Portal da Transparência (CGU)")
-    chave_salva = obter_chave_cgu_salva()
-    token_cgu = st.text_input("Token da API", value=chave_salva, type="password").strip()
-    if token_cgu:
-        st.success("Chave CGU ativa!")
+    st.subheader("🔑 Portal da Transparência (CGU)")
+    chave_servidor = obter_chave_cgu_salva()
+    if chave_servidor:
+        token_cgu = chave_servidor
+        st.success("🔐 Chave CGU protegida no servidor!")
     else:
-        st.warning("Sem chave CGU (CEIS/CNEP/Convênios desativados).")
+        token_cgu = st.text_input("Token da API (uso local)", value="", type="password").strip()
+        if token_cgu:
+            st.success("Chave CGU ativa nesta sessão!")
+        else:
+            st.warning("Sem chave CGU (CEIS/CNEP/Convênios desativados).")
 
     st.divider()
     st.caption(f"**IBGE:** {IBGE_SMH} | **TSE:** {TSE_SMH} | **TCE-RS:** {orgao_info['tce_rs']}")
