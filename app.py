@@ -15,7 +15,7 @@ import streamlit as st
 # CONFIGURAÇÃO DA PÁGINA E DADOS OFICIAIS DE SANTA MARIA DO HERVAL (RS)
 # ==============================================================================
 st.set_page_config(
-    page_title="Fiscaliza Herval V6.3 - Controle Social Completo",
+    page_title="Fiscaliza Herval V6.4 - Controle Social Completo",
     page_icon="🛡️",
     layout="wide",
 )
@@ -28,6 +28,7 @@ SICONFI_BASE = "https://apidatalake.tesouro.gov.br/ords/siconfi/tt"
 OBRASGOV_URL = "https://api.obrasgov.gestao.gov.br/obrasgov/api/projeto-investimento"
 TSE_REST_BASE = "https://divulgacandcontas.tse.jus.br/divulga/rest/v1"
 TSE_CDN_CAND_2024 = "https://cdn.tse.jus.br/estatistica/sead/odsele/consulta_cand/consulta_cand_2024.zip"
+DADOS_RS_CONVENIOS_ID = "0627e630-e05b-4eaa-bf54-a0b26d9b96b7"
 
 HEADERS_APP = {
     "User-Agent": "FiscalizaHerval/1.0 (controle-social-rs)",
@@ -193,7 +194,6 @@ def ler_csv_do_zip(zf: zipfile.ZipFile, nome_arquivo: str) -> pd.DataFrame:
 
 
 def ler_arquivo_tcers_enviado(arquivo, alvo_preferido: str = "") -> pd.DataFrame:
-    """Lê um .zip ou .csv do TCE-RS enviado manualmente pelo navegador do usuário."""
     if arquivo is None:
         return pd.DataFrame()
     nome = arquivo.name.lower()
@@ -248,6 +248,69 @@ def buscar_municipios_rs_ibge():
     except Exception:
         pass
     return CIDADES_COMPARACAO_FALLBACK
+
+
+# ==============================================================================
+# COLETOR ESTADUAL RS: DADOS.RS.GOV.BR (API CKAN — CONVÊNIOS & PARCERIAS)
+# ==============================================================================
+@st.cache_data(ttl=3600, show_spinner=False)
+def buscar_recursos_convenios_dados_rs():
+    """Consulta a API CKAN oficial do Estado do RS para descobrir os ZIPs mais recentes."""
+    url = f"https://dados.rs.gov.br/api/3/action/package_show?id={DADOS_RS_CONVENIOS_ID}"
+    try:
+        resp = requests.get(url, headers=HEADERS_BROWSER, timeout=20)
+        if resp.status_code != 200:
+            return [], f"Dados RS retornou HTTP {resp.status_code}"
+        res_list = resp.json().get("result", {}).get("resources", [])
+        uteis = [
+            r for r in res_list
+            if str(r.get("format", "")).lower() in ("zip/csv", "csv/zip", "zip", "csv")
+            and any(k in str(r.get("name", "")).upper() for k in ["DESPESA", "PARCERIA"])
+        ]
+        return uteis, ""
+    except Exception as e:
+        return [], str(e)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def baixar_e_filtrar_recurso_dados_rs(url_zip: str, filtro_texto: str = "SANTA MARIA DO HERVAL", cnpj_pref: str = "91995373000103"):
+    """Baixa ZIP do Dados RS e lê em blocos leves filtrando apenas Santa Maria do Herval."""
+    try:
+        resp = requests.get(url_zip, headers=HEADERS_BROWSER, timeout=60)
+        if resp.status_code != 200:
+            return pd.DataFrame(), f"HTTP {resp.status_code}"
+
+        raw = resp.content
+        if url_zip.lower().endswith(".zip") or raw[:2] == b"PK":
+            zf = zipfile.ZipFile(io.BytesIO(raw))
+            csvs = [n for n in zf.namelist() if n.upper().endswith(".CSV")]
+            if not csvs:
+                return pd.DataFrame(), "Nenhum CSV encontrado dentro do ZIP estadual."
+            alvo = max(csvs, key=lambda n: zf.getinfo(n).file_size)
+            stream_bytes = zf.open(alvo).read()
+        else:
+            stream_bytes = raw
+
+        partes = []
+        for enc in ("utf-8", "latin1"):
+            try:
+                for ch in pd.read_csv(
+                    io.BytesIO(stream_bytes), sep=None, engine="python", encoding=enc,
+                    dtype=str, chunksize=25000, on_bad_lines="skip",
+                ):
+                    masc = ch.astype(str).apply(
+                        lambda s: s.str.contains(filtro_texto, case=False, na=False) | s.str.contains(cnpj_pref, na=False)
+                    ).any(axis=1)
+                    if masc.any():
+                        partes.append(ch[masc])
+                break
+            except UnicodeDecodeError:
+                partes = []
+                continue
+
+        return (pd.concat(partes, ignore_index=True) if partes else pd.DataFrame()), ""
+    except Exception as e:
+        return pd.DataFrame(), str(e)
 
 
 # ==============================================================================
@@ -799,28 +862,17 @@ def buscar_balancete_tcers(ano: int, cod_orgao: str):
 
 
 # ==============================================================================
-# COLETORES: PNCP VIA /api/search/ (SEM 429!), EMENDAS PIX, CGU, MULTI24
+# COLETORES: PNCP (/api/search/), EMENDAS PIX, CGU, MULTI24
 # ==============================================================================
 @st.cache_data(ttl=3600, show_spinner=False)
 def buscar_pncp_search(cnpj_orgao: str, tipo_doc: str = "edital"):
-    """
-    Usa o endpoint oficial /api/search/ do PNCP (1 única requisição por tipo,
-    sem precisar fatiar modalidades e sem disparar HTTP 429).
-    """
     url = "https://pncp.gov.br/api/search/"
-    params = {
-        "q": cnpj_orgao,
-        "tipos_documento": tipo_doc,
-        "ordenacao": "-data",
-        "pagina": 1,
-        "tam_pagina": 100,
-    }
+    params = {"q": cnpj_orgao, "tipos_documento": tipo_doc, "ordenacao": "-data", "pagina": 1, "tam_pagina": 100}
     try:
         resp = requests.get(url, params=params, headers=HEADERS_BROWSER, timeout=25)
         if resp.status_code != 200:
             return [], f"PNCP Search retornou HTTP {resp.status_code}"
         itens = resp.json().get("items", [])
-        # Filtra para garantir que pertence ao CNPJ consultado
         filtrados = [
             it for it in itens
             if cnpj_orgao in str(it.get("orgao_cnpj", "")) or cnpj_orgao in str(it.get("numero_controle_pncp", ""))
@@ -1206,10 +1258,10 @@ def executar_auditoria_empenhos(df_emp: pd.DataFrame, url_fonte: str, ano_usado:
 # ==============================================================================
 # INTERFACE PRINCIPAL
 # ==============================================================================
-st.title("🛡️ Fiscaliza Herval V6.3 — Controle Social Completo")
+st.title("🛡️ Fiscaliza Herval V6.4 — Controle Social Completo")
 st.markdown(
     """
-    Painel de fiscalização de **Santa Maria do Herval/RS**: cruza **Gastos (TCE-RS)**, **Saúde Fiscal/LRF (SICONFI)**, **Emendas PIX (Transferegov)**, **Licitações (PNCP)**, **Eleições (TSE)**, **Portal da Prefeitura (Multi24)**, **Receita Federal** e **Lista Suja (CGU)**.
+    Painel de fiscalização de **Santa Maria do Herval/RS**: cruza **Gastos (TCE-RS)**, **Saúde Fiscal/LRF (SICONFI)**, **Emendas Federais, Estaduais & PIX**, **Licitações (PNCP)**, **Eleições (TSE)**, **Portal da Prefeitura (Multi24)**, **Receita Federal** e **Lista Suja (CGU)**.
     > **Princípio de Auditoria:** Os alertas apontam *indícios que merecem conferência documental e pedido de esclarecimento*, nunca sentença prévia.
     """
 )
@@ -1243,7 +1295,7 @@ with st.sidebar:
 aba1, aba2, aba3, aba4, aba5, aba6, aba7 = st.tabs([
     "🚨 Central de Alertas",
     "🌡️ Termômetro Fiscal",
-    "💰 Emendas & PIX",
+    "💰 Emendas (Fed & Est) & PIX",
     "📢 Licitações & Contratos",
     "🏗️ Obras Públicas",
     "🗳️ Eleições & Doadores",
@@ -1251,7 +1303,7 @@ aba1, aba2, aba3, aba4, aba5, aba6, aba7 = st.tabs([
 ])
 
 # ------------------------------------------------------------------------------
-# ABA 1: CENTRAL DE ALERTAS (COM CONTINGÊNCIA PARA 403 DO TCE-RS NA NUVEM)
+# ABA 1: CENTRAL DE ALERTAS
 # ------------------------------------------------------------------------------
 with aba1:
     st.subheader(f"Radar de Auditoria Automática — {orgao_nome} ({ano_ref})")
@@ -1270,13 +1322,12 @@ with aba1:
 
         if err_emp or df_emp.empty:
             st.warning(
-                f"O servidor do TCE-RS bloqueou a coleta automática vinda da nuvem (`{err_emp}`), pois restringe acessos de servidores fora do Brasil. "
+                f"O servidor do TCE-RS bloqueou a coleta automática vinda da nuvem (`{err_emp}`). "
                 f"**Resolva em 10 segundos usando o Passo 1 e 2 logo abaixo!**"
             )
         else:
             executar_auditoria_empenhos(df_emp, url_emp, ano_ref, qtd_top_auditar, token_cgu)
 
-    # Caixa de Contingência Inteligente (Baixar no navegador do usuário e soltar aqui)
     url_direta_emp = f"https://dados.tce.rs.gov.br/dados/municipal/empenhos/{ano_ref}/{orgao_info['tce_rs']}.csv.zip"
     with st.expander("📤 Modo Nuvem / Contingência TCE-RS (se der HTTP 403 na nuvem, use aqui!)", expanded=("df_cruz" not in st.session_state)):
         st.markdown(
@@ -1377,7 +1428,7 @@ with aba1:
             st.download_button("📥 Baixar Relatório Completo (Excel / CSV)", csv_cruz, f"alertas_smh_{ano_usado}.csv", "text/csv")
 
 # ------------------------------------------------------------------------------
-# ABA 2: TERMÔMETRO FISCAL (FUNCIONANDO 100%)
+# ABA 2: TERMÔMETRO FISCAL
 # ------------------------------------------------------------------------------
 with aba2:
     st.subheader(f"🌡️ Termômetro Fiscal da Cidade — Santa Maria do Herval ({ano_ref})")
@@ -1492,11 +1543,13 @@ with aba2:
             st.download_button("📥 Baixar Comparação (CSV)", df_comp.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"), f"comparacao_regional_{ano_siconfi}.csv", "text/csv")
 
 # ------------------------------------------------------------------------------
-# ABA 3: EMENDAS & LISTA SUJA (COM EXPLICAÇÃO PRÁTICA)
+# ABA 3: EMENDAS (FEDERAIS, ESTADUAIS RS & PIX) + LISTA SUJA
 # ------------------------------------------------------------------------------
 with aba3:
-    st.subheader("💰 Rastreamento de Emendas Parlamentares, Emendas PIX e Convênios Federais")
-    st.markdown("### 1️⃣ Emendas PIX — Transferências Especiais (Transferegov, 100% aberto)")
+    st.subheader("💰 Emendas Parlamentares (Federais & Estaduais RS), Emendas PIX e Convênios")
+
+    # 1) EMENDAS PIX FEDERAIS
+    st.markdown("### 1️⃣ Emendas PIX Federais — Transferências Especiais (Transferegov)")
     if st.button("🔎 Buscar Emendas PIX de Santa Maria do Herval", type="primary"):
         with st.spinner("Consultando Transferegov..."):
             df_pix, url_pix, err_pix = buscar_emendas_pix_transferegov("SANTA MARIA DO HERVAL", "RS")
@@ -1520,20 +1573,112 @@ with aba3:
         st.download_button("📥 Baixar Emendas PIX (CSV)", df_pix.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"), "emendas_pix_smh.csv", "text/csv")
 
     st.divider()
-    st.markdown("### 2️⃣ Convênios Federais, Emendas & Lista Suja (CGU)")
+
+    # 2) EMENDAS ESTADUAIS RS & CONVÊNIOS/PARCERIAS DO ESTADO (NOVO!)
+    st.markdown("### 2️⃣ Emendas Parlamentares Estaduais (RS) & Repasses do Estado")
+    st.caption(
+        "Combina os dados abertos oficiais do **Estado do RS (`dados.rs.gov.br` — CAGE/SEFAZ)** "
+        "com o **Painel de Emendas Estaduais (Power BI)** e a **Assembleia Legislativa (ALRS)**."
+    )
+
+    col_est1, col_est2 = st.columns(2)
+    with col_est1:
+        st.markdown("#### 🏛️ Convênios de Despesa & Parcerias do Estado (`dados.rs.gov.br`)")
+        if st.button("🔎 Buscar Repasses/Convênios do Estado RS para SMH", type="primary"):
+            with st.spinner("Consultando catálogo oficial CKAN do Estado do RS (dados.rs.gov.br)..."):
+                recursos_rs, err_rs = buscar_recursos_convenios_dados_rs()
+            if err_rs or not recursos_rs:
+                st.warning(f"Não foi possível acessar a API do Dados RS automaticamente ({err_rs}). Use os links oficiais ao lado.")
+            else:
+                resultados_est = {}
+                for rec in recursos_rs:
+                    nome_r = rec.get("name", "Arquivo RS")
+                    url_r = rec.get("url", "")
+                    if url_r:
+                        df_r_est, err_dl = baixar_e_filtrar_recurso_dados_rs(url_r, "SANTA MARIA DO HERVAL", ORGAOS["Prefeitura Municipal de Santa Maria do Herval"]["cnpj"])
+                        resultados_est[nome_r] = (df_r_est, url_r, err_dl)
+                st.session_state["res_dados_rs"] = resultados_est
+
+        if "res_dados_rs" in st.session_state:
+            for nome_r, (df_r_est, url_r, err_dl) in st.session_state["res_dados_rs"].items():
+                st.markdown(f"**{nome_r}** — [Link direto do arquivo estadual]({url_r})")
+                if err_dl:
+                    st.warning(f"Aviso ao baixar '{nome_r}': {err_dl}")
+                elif df_r_est.empty:
+                    st.info(f"Nenhum registro com 'Santa Maria do Herval' encontrado em {nome_r}.")
+                else:
+                    st.success(f"{len(df_r_est)} registro(s) encontrado(s) para Santa Maria do Herval!")
+                    st.dataframe(df_r_est, use_container_width=True)
+                    st.download_button(
+                        f"📥 Baixar {nome_r} (CSV)",
+                        df_r_est.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"),
+                        f"estado_rs_{limpar_digitos(nome_r)[:10] or 'dados'}_smh.csv",
+                        "text/csv",
+                        key=f"dl_rs_{nome_r}",
+                    )
+
+    with col_est2:
+        st.markdown("#### 🗳️ Painel Oficial de Emendas dos Deputados Estaduais (CAGE/SPGG)")
+        st.markdown(
+            "Como o painel específico por **Deputado Estadual** fica dentro de um relatório Power BI do Governo do RS:  \n"
+            "1. Abra o **[Painel de Emendas Estaduais — Transparência RS](https://www.transparencia.rs.gov.br/emendas-parlamentares/emendas-parlamentares-estaduais/dados/)** "
+            "*(ou o **[Portal da ALRS](https://transparencia.al.rs.gov.br/)**)*.  \n"
+            "2. Filtre por **Santa Maria do Herval** e clique em **Exportar dados (`.csv`)**.  \n"
+            "3. Envie o `.csv` abaixo para resumirmos automaticamente por Deputado Estadual!"
+        )
+        arq_est_em = st.file_uploader("Enviar CSV exportado do Painel de Emendas Estaduais (RS):", type=["csv"], key="up_emendas_rs")
+        if arq_est_em is not None:
+            try:
+                raw_est = arq_est_em.getvalue()
+                df_em_est = pd.DataFrame()
+                for enc in ("utf-8-sig", "utf-8", "latin1"):
+                    try:
+                        df_em_est = pd.read_csv(io.BytesIO(raw_est), sep=None, engine="python", encoding=enc, dtype=str, on_bad_lines="skip")
+                        break
+                    except Exception:
+                        continue
+                if df_em_est.empty:
+                    st.error("Não foi possível ler o CSV.")
+                else:
+                    st.success(f"{len(df_em_est)} emenda(s) estadual(is) carregada(s)!")
+                    col_dep = encontrar_coluna(df_em_est, ["Deputado", "Autor", "Parlamentar", "NM_PARLAMENTAR", "Autoria"])
+                    col_vprev = encontrar_coluna(df_em_est, ["Valor Previsto", "Previsto", "Valor Indicado", "Valor", "VL_PREVISTO"])
+                    col_vreal = encontrar_coluna(df_em_est, ["Valor Realizado", "Valor Pago", "Realizado", "Pago", "VL_PAGO"])
+
+                    if col_vprev:
+                        df_em_est["_VP"] = df_em_est[col_vprev].apply(converter_numero)
+                    if col_vreal:
+                        df_em_est["_VR"] = df_em_est[col_vreal].apply(converter_numero)
+
+                    if col_dep and col_vprev:
+                        agg_dict = {"Qtd_Emendas": (col_dep, "count"), "Previsto": ("_VP", "sum")}
+                        if col_vreal:
+                            agg_dict["Realizado_Pago"] = ("_VR", "sum")
+                        resumo_dep = df_em_est.groupby(col_dep, as_index=False).agg(**agg_dict).sort_values("Previsto", ascending=False)
+                        st.markdown("**Resumo por Deputado Estadual:**")
+                        st.dataframe(resumo_dep, use_container_width=True)
+
+                    st.dataframe(df_em_est.drop(columns=["_VP", "_VR"], errors="ignore"), use_container_width=True)
+            except Exception as e:
+                st.error(f"Erro ao processar arquivo: {e}")
+
+    st.divider()
+
+    # 3) CONVÊNIOS FEDERAIS, EMENDAS FEDERAIS & LISTA SUJA (CGU)
+    st.markdown("### 3️⃣ Convênios Federais, Emendas Federais & Lista Suja (CGU)")
     if not token_cgu:
-        st.info("Informe sua chave da CGU na barra lateral.")
+        st.info("Chave CGU não configurada.")
     else:
         col_cgu1, col_cgu2 = st.columns(2)
         with col_cgu1:
-            if st.button("🔎 Buscar Convênios (IBGE 4316956)"):
+            if st.button("🔎 Buscar Convênios Federais (IBGE 4316956)"):
                 df_cv, err_cv = buscar_convenios_cgu(IBGE_SMH, data_ini.strftime("%d/%m/%Y"), data_fim.strftime("%d/%m/%Y"), token_cgu)
                 if err_cv: st.error(err_cv)
                 elif df_cv.empty: st.info("Nenhum convênio nesse período (amplie a Data Inicial na barra lateral).")
                 else: st.dataframe(df_cv, use_container_width=True)
         with col_cgu2:
-            autor_busca = st.text_input("Nome do Parlamentar:")
-            if st.button("🔎 Buscar Emendas do Parlamentar"):
+            autor_busca = st.text_input("Nome do Parlamentar Federal:")
+            if st.button("🔎 Buscar Emendas do Parlamentar Federal"):
                 df_em, err_em = buscar_emendas_cgu(ano_ref, autor_busca, token_cgu)
                 if err_em: st.error(err_em)
                 elif df_em.empty: st.info("Nenhuma emenda retornada.")
@@ -1553,7 +1698,7 @@ with aba3:
             else: st.success("Nada consta no CEIS ou CNEP.")
 
 # ------------------------------------------------------------------------------
-# ABA 4: LICITAÇÕES & CONTRATOS (PNCP VIA /api/search/ SEM 429 + CONTINGÊNCIA TCE-RS)
+# ABA 4: LICITAÇÕES & CONTRATOS
 # ------------------------------------------------------------------------------
 with aba4:
     st.subheader("Licitações e Contratos (2024–2026) — PNCP + TCE-RS LicitaCon")
@@ -1637,7 +1782,7 @@ with aba4:
                 st.download_button("📥 Baixar Filtrado (CSV)", df_lc_up.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig"), f"licitacon_{tipo_lc}_smh.csv", "text/csv")
 
 # ------------------------------------------------------------------------------
-# ABA 5: OBRAS PÚBLICAS (TCE-RS / UPLOAD + PREFEITURA MULTI24 NA NUVEM!)
+# ABA 5: OBRAS PÚBLICAS
 # ------------------------------------------------------------------------------
 with aba5:
     st.subheader(f"🏗️ Fiscalização de Obras, Reformas e Pavimentação — {orgao_nome} ({ano_ref})")
@@ -1678,7 +1823,7 @@ with aba5:
     st.markdown("🔗 **[Abrir Painel Oficial do Obrasgov.br no navegador](https://www.gov.br/transferegov/pt-br/obrasgov)**")
 
 # ------------------------------------------------------------------------------
-# ABA 6: ELEIÇÕES & DOADORES (TSE CDN + LEITOR COMPLETO DE DOADORES EM CHUNKS)
+# ABA 6: ELEIÇÕES & DOADORES
 # ------------------------------------------------------------------------------
 with aba6:
     st.subheader("🗳️ Eleições Municipais 2024 & Doadores de Campanha (TSE)")
@@ -1714,9 +1859,8 @@ with aba6:
     st.divider()
     st.markdown("### 📂 Cruzamento Automático de Doadores via CSV Oficial do TSE")
     st.markdown(
-        "Como o servidor ao vivo do TSE bloqueia IPs estrangeiros (`HTTP 403`), para cruzar **todos os doadores** automaticamente na nuvem:\n"
         "1. Baixe em **[dadosabertos.tse.jus.br](https://dadosabertos.tse.jus.br)** o arquivo `receitas_candidatos_2024_RS.csv` (ou dentro do ZIP de Prestação de Contas 2024).\n"
-        "2. Envie aqui abaixo — o sistema lê o arquivo inteiro em blocos leves e separa automaticamente os candidatos de Santa Maria do Herval (`86207`)."
+        "2. Envie aqui abaixo — o sistema separa Santa Maria do Herval (`86207`) e cruza com os fornecedores da Aba 1."
     )
     arq_tse = st.file_uploader("Enviar CSV (ou ZIP) de Receitas Eleitorais do TSE", type=["csv", "zip"], key="up_tse_rec")
     if arq_tse is not None:
